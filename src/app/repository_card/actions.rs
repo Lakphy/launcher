@@ -1,5 +1,6 @@
 //! Row actions keep the clicked checkout independent of the task's cwd.
 use super::*;
+use git_scope::{Operation, RemoteAction};
 use gpui_component::button::{ButtonCustomVariant, ButtonVariants as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ impl RowLayout {
 /// display index, or infer the workspace checkout from the first visible row.
 #[derive(Clone)]
 struct RowTarget {
+    server: launcher_client::profiles::ServerKey,
     site: CardSite,
     session: Option<Uuid>,
     workspace: PathBuf,
@@ -49,7 +51,8 @@ impl RowTarget {
                 app.right_panel_visible && app.active_right_panel_surface().is_none()
             }
         };
-        app.state.selected_session == self.session
+        app.server.key() == self.server
+            && app.server.state.selected_session == self.session
             && site_active
             && app
                 .selected_workspace_path()
@@ -58,7 +61,9 @@ impl RowTarget {
             && if self.legacy {
                 app.legacy_workspace_checkout(&self.workspace) == Some(self.root.as_path())
             } else {
-                app.repository_card
+                app.server
+                    .git
+                    .repositories
                     .review_checkout(&self.workspace, Some(&self.root))
                     .is_some()
             }
@@ -75,21 +80,6 @@ impl RowTarget {
                 || (app.workspace_has_checkout()
                     && app.repository_root(&self.workspace) == self.root))
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RemoteAction {
-    Fetch,
-    Pull,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum Operation {
-    Remote(RemoteAction),
-    Index { path: String, staged: bool },
-    DiscardFile { path: String },
-    DiscardAll,
-    Checkout,
 }
 
 impl RemoteAction {
@@ -150,12 +140,15 @@ impl Launcher {
                 .map(|project| project.path.as_path())
         })?;
         let target = RowTarget {
+            server: self.server.key(),
             site,
-            session: self.state.selected_session,
+            session: self.server.state.selected_session,
             workspace: workspace.to_owned(),
             root: root.to_owned(),
             legacy: self
-                .repository_card
+                .server
+                .git
+                .repositories
                 .snapshot(workspace)?
                 .legacy_checkout
                 .is_some(),
@@ -314,8 +307,9 @@ impl Launcher {
         let prefix = site.slot_prefix();
         let compact = layout.compact();
         let menu_only = layout == RowLayout::MenuOnly;
-        let session = self.state.selected_session;
-        let pending = self.repository_card.operations.get(&row.root);
+        let session = self.server.state.selected_session;
+        let server = self.server.key();
+        let pending = self.server.git.pending(&row.root);
         let disabled_by_operation = self.repository_busy(&row.root);
         let discard_button = (!menu_only && status.uncommitted > 0).then(|| {
             let root = row.root.clone();
@@ -361,7 +355,8 @@ impl Launcher {
             })
             .on_activation(cx, move |this, window, cx| {
                 if enabled
-                    && this.state.selected_session == session
+                    && this.server.key() == server
+                    && this.server.state.selected_session == session
                     && let Some(workspace) = workspace.clone()
                 {
                     this.confirm_discard_repository_changes(
@@ -424,7 +419,10 @@ impl Launcher {
                             label.into_any_element()
                         })
                         .on_activation(cx, move |this, _, cx| {
-                            if enabled && this.state.selected_session == session {
+                            if enabled
+                                && this.server.key() == server
+                                && this.server.state.selected_session == session
+                            {
                                 this.sync_repository(&root, op, cx);
                             }
                         })
@@ -537,7 +535,8 @@ impl Launcher {
                             ),
                     )
                     .on_activation(cx, move |this, _, cx| {
-                        if this.state.selected_session == session
+                        if this.server.key() == server
+                            && this.server.state.selected_session == session
                             && this.has_review_repository(&root)
                         {
                             this.open_review(Some(root.clone()), source, cx);
@@ -551,7 +550,7 @@ impl Launcher {
     pub(super) fn has_review_repository(&self, root: &Path) -> bool {
         self.selected_workspace_path()
             .or_else(|| self.selected_project().map(|p| p.path.as_path()))
-            .and_then(|cwd| self.repository_card.snapshot(cwd))
+            .and_then(|cwd| self.server.git.repositories.snapshot(cwd))
             .is_some_and(|snapshot| snapshot.index_of(root).is_some())
     }
 
@@ -559,12 +558,16 @@ impl Launcher {
     /// share a lock with review actions on the enclosing checkout, never with
     /// the first arbitrary child of a plain directory.
     pub(in crate::app) fn repository_root<'a>(&'a self, path: &'a Path) -> &'a Path {
-        self.visible_branch_snapshot
+        self.server
+            .git
+            .visible_branch_snapshot
             .as_ref()
             .filter(|(workspace, _)| workspace == path)
             .map(|(_, snapshot)| snapshot.repository.as_path())
             .or_else(|| {
-                self.repository_card
+                self.server
+                    .git
+                    .repositories
                     .review_checkout(path, None)
                     .map(|(root, _)| root)
             })
@@ -572,48 +575,25 @@ impl Launcher {
     }
 
     pub(in crate::app) fn repository_busy(&self, path: &Path) -> bool {
-        let root = self.repository_root(path);
-        self.repository_card.operations.contains_key(root)
-            || self.pending_commit_repository() == Some(root)
+        self.server.git.repository_busy(self.repository_root(path))
     }
 
     pub(in crate::app) fn checkout_pending(&self, path: &Path) -> bool {
-        self.repository_card
-            .operations
-            .get(self.repository_root(path))
-            == Some(&Operation::Checkout)
-    }
-
-    pub(in crate::app) fn reserve_checkout(&mut self, workspace: &Path) -> Option<PathBuf> {
-        if self.repository_busy(workspace) {
-            return None;
-        }
-        let root = self.repository_root(workspace).to_owned();
-        self.repository_card
-            .operations
-            .insert(root.clone(), Operation::Checkout);
-        Some(root)
-    }
-
-    pub(in crate::app) fn release_checkout(&mut self, root: &Path) {
-        self.repository_card.operations.remove(root);
+        self.server.git.pending(self.repository_root(path)) == Some(&Operation::Checkout)
     }
 
     pub(in crate::app) fn file_action_pending(&self, root: &Path, file: &str, stage: bool) -> bool {
-        matches!(self.repository_card.operations.get(root),
+        matches!(self.server.git.pending(root),
             Some(Operation::Index {path, staged}) if path == file && *staged == stage)
     }
 
     pub(in crate::app) fn file_discard_pending(&self, root: &Path, file: &str) -> bool {
-        matches!(self.repository_card.operations.get(root),
+        matches!(self.server.git.pending(root),
             Some(Operation::DiscardFile { path }) if path == file)
     }
 
     pub(in crate::app) fn repository_discard_pending(&self, root: &Path) -> bool {
-        matches!(
-            self.repository_card.operations.get(root),
-            Some(Operation::DiscardAll)
-        )
+        matches!(self.server.git.pending(root), Some(Operation::DiscardAll))
     }
 
     /// Some tasks start inside a checkout and others contain several. Drop
@@ -626,8 +606,8 @@ impl Launcher {
     ) {
         for path in [workspace, root] {
             let key = path.to_owned();
-            self.branch_snapshots.invalidate(&key);
-            self.repository_card.queries.invalidate(&key);
+            self.server.git.branch_snapshots.invalidate(&key);
+            self.server.git.repositories.queries.invalidate(&key);
         }
         let current = self
             .selected_workspace_path()
@@ -661,7 +641,9 @@ impl Launcher {
             return;
         }
         let Some((_, label)) = self
-            .repository_card
+            .server
+            .git
+            .repositories
             .review_checkout(&workspace, Some(&root))
         else {
             return;
@@ -673,14 +655,15 @@ impl Launcher {
             relative_path: PathBuf::from(&path),
             staged,
         };
-        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
-        self.repository_card.operations.insert(
-            root.clone(),
+        let Some((mutation, client)) = self.server.begin_git_mutation(
+            &root,
             Operation::Index {
                 path: path.clone(),
                 staged,
             },
-        );
+        ) else {
+            return;
+        };
         cx.notify();
         cx.spawn(async move |launcher, cx| {
             let result = cx
@@ -688,7 +671,9 @@ impl Launcher {
                 .spawn(async move { client.request(operation) })
                 .await;
             let _ = launcher.update(cx, |this, cx| {
-                this.repository_card.operations.remove(&root);
+                if !this.server.finish_git_mutation(&root, mutation) {
+                    return;
+                }
                 if !matches!(&result, Ok(WorkspaceResult::Ack)) {
                     let detail = result
                         .err()
@@ -739,9 +724,9 @@ impl Launcher {
                 tr!("diff.discard_unstaged_file_detail", repo = &label),
             ),
         };
-        let session = self.state.selected_session;
-        let connection = self.daemon.client();
-        let client = launcher_client::WorkspaceClient::new(connection.clone());
+        let session = self.server.state.selected_session;
+        let connection = self.server.applied_connection();
+        let client = launcher_client::WorkspaceClient::new(connection.client.clone());
         let prepare = WorkspaceOperation::PrepareDiscard {
             cwd: workspace.clone(),
             repository: root.clone(),
@@ -754,6 +739,15 @@ impl Launcher {
                 .background_executor()
                 .spawn(async move { client.request(prepare) })
                 .await;
+            if !launcher
+                .read_with(cx, |this, _| {
+                    this.server.accepts(&connection)
+                        && this.server.state.selected_session == session
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
             let (revision, paths) = match result {
                 Ok(launcher_client::WorkspaceResult::DiscardPlan { revision, paths })
                     if !paths.is_empty() =>
@@ -803,8 +797,8 @@ impl Launcher {
                 return;
             }
             let _ = launcher.update(cx, |this, cx| {
-                if this.state.selected_session != session
-                    || !connection.same_connection(&this.daemon.client())
+                if this.server.state.selected_session != session
+                    || !this.server.accepts(&connection)
                 {
                     return;
                 }
@@ -839,10 +833,12 @@ impl Launcher {
             expected_revision: Some(revision),
             scope,
         };
-        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
-        self.repository_card
-            .operations
-            .insert(root.clone(), Operation::DiscardFile { path: path.clone() });
+        let Some((mutation, client)) = self
+            .server
+            .begin_git_mutation(&root, Operation::DiscardFile { path: path.clone() })
+        else {
+            return;
+        };
         cx.notify();
         cx.spawn(async move |launcher, cx| {
             let result = cx
@@ -850,7 +846,9 @@ impl Launcher {
                 .spawn(async move { client.request(operation) })
                 .await;
             let _ = launcher.update(cx, |this, cx| {
-                this.repository_card.operations.remove(&root);
+                if !this.server.finish_git_mutation(&root, mutation) {
+                    return;
+                }
                 let success = matches!(&result, Ok(WorkspaceResult::Ack));
                 if success {
                     this.show_success_toast(tr!("diff.discarded_file", path = &path));
@@ -908,9 +906,9 @@ impl Launcher {
                 tr!("repositories.discard_unstaged_all_detail"),
             ),
         };
-        let session = self.state.selected_session;
-        let connection = self.daemon.client();
-        let client = launcher_client::WorkspaceClient::new(connection.clone());
+        let session = self.server.state.selected_session;
+        let connection = self.server.applied_connection();
+        let client = launcher_client::WorkspaceClient::new(connection.client.clone());
         let prepare = WorkspaceOperation::PrepareDiscard {
             cwd: workspace.clone(),
             repository: root.clone(),
@@ -923,6 +921,15 @@ impl Launcher {
                 .background_executor()
                 .spawn(async move { client.request(prepare) })
                 .await;
+            if !launcher
+                .read_with(cx, |this, _| {
+                    this.server.accepts(&connection)
+                        && this.server.state.selected_session == session
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
             let (revision, paths) = match result {
                 Ok(launcher_client::WorkspaceResult::DiscardPlan { revision, paths })
                     if !paths.is_empty() =>
@@ -972,8 +979,8 @@ impl Launcher {
                 return;
             }
             let _ = launcher.update(cx, |this, cx| {
-                if this.state.selected_session != session
-                    || !connection.same_connection(&this.daemon.client())
+                if this.server.state.selected_session != session
+                    || !this.server.accepts(&connection)
                 {
                     return;
                 }
@@ -1006,10 +1013,10 @@ impl Launcher {
             expected_revision: Some(revision),
             scope,
         };
-        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
-        self.repository_card
-            .operations
-            .insert(root.clone(), Operation::DiscardAll);
+        let Some((mutation, client)) = self.server.begin_git_mutation(&root, Operation::DiscardAll)
+        else {
+            return;
+        };
         cx.notify();
         cx.spawn(async move |launcher, cx| {
             let result = cx
@@ -1017,7 +1024,9 @@ impl Launcher {
                 .spawn(async move { client.request(operation) })
                 .await;
             let _ = launcher.update(cx, |this, cx| {
-                this.repository_card.operations.remove(&root);
+                if !this.server.finish_git_mutation(&root, mutation) {
+                    return;
+                }
                 let success = matches!(&result, Ok(WorkspaceResult::Ack));
                 if success {
                     let message = match scope {
@@ -1072,7 +1081,7 @@ impl Launcher {
         else {
             return;
         };
-        let Some(snapshot) = self.repository_card.snapshot(&workspace) else {
+        let Some(snapshot) = self.server.git.repositories.snapshot(&workspace) else {
             return;
         };
         let Some(row) = snapshot.index_of(root).and_then(|i| snapshot.rows.get(i)) else {
@@ -1088,10 +1097,10 @@ impl Launcher {
         let label = row.label.clone();
         let root = root.to_owned();
         let cwd = root.clone();
-        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
-        self.repository_card
-            .operations
-            .insert(root.clone(), Operation::Remote(op));
+        let Some((mutation, client)) = self.server.begin_git_mutation(&root, Operation::Remote(op))
+        else {
+            return;
+        };
         cx.notify();
         cx.spawn(async move |launcher, cx| {
             let result = cx
@@ -1104,7 +1113,9 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |this, cx| {
-                this.repository_card.operations.remove(&root);
+                if !this.server.finish_git_mutation(&root, mutation) {
+                    return;
+                }
                 let success = matches!(&result, Ok(WorkspaceResult::Ack));
                 if success {
                     let message = match op {
@@ -1155,6 +1166,7 @@ mod tests {
     fn only_the_enclosing_checkout_can_include_unstaged_files() {
         let workspace_checkout = |workspace: &str, root: &str| {
             RowTarget {
+                server: launcher_client::profiles::ServerKey::LOCAL,
                 site: CardSite::Overview,
                 session: None,
                 workspace: workspace.into(),

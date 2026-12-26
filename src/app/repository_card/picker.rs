@@ -29,7 +29,7 @@ impl Launcher {
         let cwd = self
             .selected_workspace_path()
             .or_else(|| self.selected_project().map(|p| p.path.as_path()))?;
-        let data = self.repository_card.snapshot(cwd)?.clone();
+        let data = self.server.git.repositories.snapshot(cwd)?.clone();
         if data.rows.is_empty() {
             return None;
         }
@@ -66,7 +66,8 @@ impl Launcher {
         let focus = picker.focus.clone();
         let list_state = picker.list.clone();
         let scrollbar = picker.scrollbar.clone();
-        let session = self.state.selected_session;
+        let server = self.server.key();
+        let session = self.server.state.selected_session;
         let weak = cx.entity().downgrade();
         Some(popover(
             chip,
@@ -96,7 +97,8 @@ impl Launcher {
                         window.focus(popup.trigger_focus(), cx);
                         window.refresh();
                         let _ = weak.update(cx, |this, cx| {
-                            if this.state.selected_session == session
+                            if this.server.key() == server
+                                && this.server.state.selected_session == session
                                 && this.has_review_repository(&row.root)
                             {
                                 this.select_review_repository(row.root.clone(), cx);

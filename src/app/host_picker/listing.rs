@@ -279,7 +279,7 @@ impl Launcher {
         picker.error = None;
         let request = Uuid::new_v4();
         picker.request = request;
-        let client = WorkspaceClient::new(picker.client.clone());
+        let client = WorkspaceClient::new(picker.source.client.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             if debounce {
@@ -391,7 +391,7 @@ impl Launcher {
             return;
         };
         let op = picker.browse(Some(item.entry.absolute_path.clone()), String::new(), None);
-        let client = WorkspaceClient::new(picker.client.clone());
+        let client = WorkspaceClient::new(picker.source.client.clone());
         let request = Uuid::new_v4();
         picker.child_request = request;
         cx.spawn(async move |this, cx| {

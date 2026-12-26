@@ -12,6 +12,7 @@ pub mod driver;
 pub mod management;
 pub mod persistence;
 mod process;
+pub mod profiles;
 mod workspace_client;
 
 pub use client::{DaemonClient, ProbeError, RuntimeSubscription, TerminalSubscription};

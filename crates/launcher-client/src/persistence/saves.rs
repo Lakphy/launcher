@@ -1,4 +1,4 @@
-//! The desktop has one task writer. Coalesce edits *before* copying transcripts:
+//! Each host owns a task writer. Coalesce edits *before* copying transcripts:
 //! while a request is outstanding only the generations and save flags advance.
 use super::*;
 use std::time::{Duration, Instant};
@@ -19,61 +19,6 @@ impl DirtySessions {
         self.versions
             .retain(|id, version| saved.get(id) != Some(version));
     }
-}
-
-#[derive(Default)]
-struct PreferenceWriter {
-    closing: AtomicBool,
-    writer: Mutex<()>,
-}
-
-struct Preferences {
-    settings: Option<(PathBuf, AppSettings)>,
-    state: (PathBuf, AppState),
-    writes: Arc<PreferenceWriter>,
-}
-
-impl Preferences {
-    fn write(self) -> io::Result<()> {
-        let _writer = self.writes.writer.lock();
-        let current = || !self.writes.closing.load(Ordering::Acquire);
-        if !current() {
-            return Ok(());
-        }
-        let settings = match self.settings {
-            Some((path, settings)) => write_json_if_current(&path, &settings, current),
-            None => Ok(()),
-        };
-        // An older write stuck syncing app.json must never start publishing
-        // stale state.json after the quit snapshot has been staged.
-        if !current() {
-            return settings;
-        }
-        settings.and(write_json_if_current(&self.state.0, &self.state.1, current))
-    }
-
-    fn finish(self) -> impl Future<Output = io::Result<()>> {
-        // Don't serialize two sync_all calls inside GPUI's quit budget. Publish
-        // complete restart candidates before waiting for a prior writer or
-        // remote ACK. Dropping the quit future only stops waiting for them.
-        self.writes.closing.store(true, Ordering::Release);
-        let writes = self.writes.clone();
-        let settings = quit_worker(move || match self.settings {
-            Some((path, settings)) => finish_file(&path, &settings, &writes),
-            None => Err(io::Error::other(
-                "not overwriting unreadable desktop settings",
-            )),
-        });
-        let window = quit_worker(move || finish_file(&self.state.0, &self.state.1, &self.writes));
-        async move { settings.await.and(window.await) }
-    }
-}
-
-fn finish_file(path: &Path, value: &impl Serialize, writes: &PreferenceWriter) -> io::Result<()> {
-    let staged = path.with_extension("json.quit");
-    write_quit_recovery(&staged, value)?;
-    let _writer = writes.writer.lock();
-    fs::rename(staged, path)
 }
 
 struct Patch {
@@ -152,7 +97,6 @@ impl Patch {
 
 struct Batch {
     client: crate::DaemonClient,
-    preferences: Option<Preferences>,
     patch: Option<Patch>,
     removals: Vec<Uuid>,
 }
@@ -162,19 +106,12 @@ struct Receipt {
     generations: HashMap<Uuid, u64>,
     removed: Vec<Uuid>,
     patch_failed: bool,
-    preferences_failed: bool,
     error: Option<io::Error>,
 }
 
 impl Batch {
     fn execute(self, daemon: &DaemonSupervisor) -> Receipt {
         let mut receipt = Receipt::default();
-        if let Some(prefs) = self.preferences
-            && let Err(error) = prefs.write()
-        {
-            receipt.preferences_failed = true;
-            receipt.error = Some(error);
-        }
         if !self.client.same_connection(&daemon.client()) {
             receipt.patch_failed = self.patch.is_some();
             receipt.error = Some(io::Error::other("Host connection changed during task save"));
@@ -214,8 +151,6 @@ pub(super) struct SaveQueue {
     writer: crossbeam_channel::Sender<Job>,
     wake: Option<smol::channel::Sender<()>>,
     in_flight: Option<smol::channel::Receiver<Receipt>>,
-    preferences: bool,
-    preference_writes: Arc<PreferenceWriter>,
     tasks: bool,
     removals: HashSet<Uuid>,
     // A catalog read that started before our ACK may arrive after it. Keep
@@ -247,8 +182,6 @@ impl SaveQueue {
             writer,
             wake: None,
             in_flight: None,
-            preferences: false,
-            preference_writes: Arc::default(),
             tasks: false,
             removals: HashSet::new(),
             committed: HashMap::new(),
@@ -284,7 +217,6 @@ impl SaveQueue {
             state.dirty_sessions.versions.remove(&id);
         }
         self.tasks |= receipt.patch_failed;
-        self.preferences |= receipt.preferences_failed;
         if let Some(error) = receipt.error {
             self.retry_at = Some(now + Duration::from_secs(1 << self.failures.min(5)));
             self.failures = self.failures.saturating_add(1);
@@ -301,12 +233,12 @@ impl StateStore {
         self.saves.wake = Some(wake);
     }
 
-    pub fn save(&mut self, state: &PersistedState) -> io::Result<()> {
-        self.saves.preferences = true;
-        self.save_tasks(state)
-    }
-
     pub fn save_tasks(&mut self, state: &PersistedState) -> io::Result<()> {
+        // A preference-only edit while waiting for the first catalog must
+        // neither report a connection failure nor create pending host work.
+        if state.dirty_sessions.versions.is_empty() && self.saves.removals.is_empty() {
+            return Ok(());
+        }
         self.saves.tasks = true;
         self.dispatch_save(state)?;
         if !self.task_state_loaded.load(Ordering::Acquire) {
@@ -326,16 +258,10 @@ impl StateStore {
         Ok(())
     }
 
-    fn capture_batch(&self, state: &PersistedState, preferences: bool, tasks: bool) -> Batch {
+    fn capture_batch(&self, state: &PersistedState, tasks: bool) -> Batch {
         let loaded = self.task_state_loaded.load(Ordering::Acquire);
         Batch {
             client: self.daemon.client(),
-            preferences: preferences.then(|| Preferences {
-                settings: (!self.settings_read_failed.load(Ordering::Acquire))
-                    .then(|| (self.app_settings_path.clone(), state.app_settings())),
-                state: (self.app_state_path.clone(), state.app_state()),
-                writes: self.saves.preference_writes.clone(),
-            }),
             // Projects use their own operations. Empty session saves would
             // wake the host after its final drain for a device-only change.
             patch: (tasks && loaded && !state.dirty_sessions.versions.is_empty())
@@ -353,27 +279,17 @@ impl StateStore {
         let queue = &self.saves;
         if queue.in_flight.is_some()
             || queue.retry_at.is_some_and(|at| at > Instant::now())
-            || !(queue.preferences
-                || (self.task_state_loaded.load(Ordering::Acquire)
-                    && (queue.tasks || !queue.removals.is_empty())))
+            || !self.task_state_loaded.load(Ordering::Acquire)
+            || (!queue.tasks && queue.removals.is_empty())
         {
             return Ok(());
         }
-        let batch = self.capture_batch(state, queue.preferences, queue.tasks);
-        let captured_tasks = self.task_state_loaded.load(Ordering::Acquire);
-        if batch.patch.is_none() && batch.removals.is_empty() && batch.preferences.is_none() {
-            if captured_tasks {
-                self.saves.tasks = false;
-            }
-            self.saves.retry_at = None;
-            return Ok(());
+        let batch = self.capture_batch(state, queue.tasks);
+        if batch.patch.is_some() || !batch.removals.is_empty() {
+            self.saves.in_flight = Some(self.saves.submit(batch)?);
         }
-        self.saves.in_flight = Some(self.saves.submit(batch)?);
         self.saves.retry_at = None;
-        self.saves.preferences = false;
-        if captured_tasks {
-            self.saves.tasks = false;
-        }
+        self.saves.tasks = false;
         Ok(())
     }
 
@@ -444,24 +360,11 @@ impl StateStore {
         &self,
         state: &PersistedState,
     ) -> impl Future<Output = io::Result<()>> + use<> {
-        let saved = self.finish_saves(state);
-        smol::future::race(saved, async {
-            // Leave room inside GPUI's 200ms shutdown timeout.
-            smol::Timer::after(Duration::from_millis(150)).await;
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "desktop save not acknowledged before quit",
-            ))
-        })
+        with_quit_deadline(self.finish_saves(state))
     }
 
     fn finish_saves(&self, state: &PersistedState) -> impl Future<Output = io::Result<()>> + use<> {
-        let mut batch = self.capture_batch(state, true, true);
-        let preferences = batch
-            .preferences
-            .take()
-            .expect("requested final preferences")
-            .finish();
+        let mut batch = self.capture_batch(state, true);
         // A compact acknowledgement cannot prove individual queued messages
         // survived a merge. Require their IDs in the final host receipt.
         if let Some(patch) = &mut batch.patch {
@@ -472,26 +375,13 @@ impl StateStore {
             }
         }
         let submitted = self.saves.submit(batch);
-        // Follow late acknowledgements even after the UI has stopped waiting.
-        let (tx, done) = smol::channel::bounded(1);
-        smol::spawn(async move {
-            let receipt = match submitted {
-                Ok(rx) => rx
-                    .recv()
-                    .await
-                    .map_err(|_| io::Error::other("desktop task writer stopped")),
-                Err(error) => Err(error),
-            };
-            let _ = tx.try_send(receipt.and_then(|r| r.error.map_or(Ok(()), Err)));
-        })
-        .detach();
+        // The writer runs independently if the caller stops waiting.
         async move {
-            let local = preferences.await;
-            let remote = done
+            let receipt = submitted?
                 .recv()
                 .await
                 .map_err(|_| io::Error::other("desktop task writer stopped"))?;
-            local.and(remote)
+            receipt.error.map_or(Ok(()), Err)
         }
     }
 }

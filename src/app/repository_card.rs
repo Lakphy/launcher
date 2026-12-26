@@ -35,10 +35,12 @@ impl CardSite {
 }
 
 pub(super) struct RepositoryCard {
-    pub(super) activity_refresh: Option<gpui::Task<()>>,
-    pub(super) expanded: HashMap<CardSite, PathBuf>,
-    operations: HashMap<PathBuf, actions::Operation>,
+    pub(super) activity_refresh: Option<(launcher_client::profiles::ServerKey, gpui::Task<()>)>,
     picker: picker::RepositoryPicker,
+}
+
+pub(super) struct RepositoryCache {
+    pub(super) expanded: HashMap<CardSite, PathBuf>,
     queries: QueryCache<PathBuf, Snapshot>,
     requests: DiscoveryRequests<PathBuf>,
     visible: Option<(PathBuf, Arc<Snapshot>)>,
@@ -48,13 +50,31 @@ impl RepositoryCard {
     pub(super) fn new(cx: &mut Context<Launcher>) -> Self {
         Self {
             activity_refresh: None,
-            expanded: HashMap::new(),
-            operations: HashMap::new(),
             picker: picker::RepositoryPicker::new(cx),
+        }
+    }
+}
+
+impl Default for RepositoryCache {
+    fn default() -> Self {
+        Self {
+            expanded: HashMap::new(),
             queries: QueryCache::new(MAX_CACHED_WORKSPACES),
             requests: DiscoveryRequests::new(),
             visible: None,
         }
+    }
+}
+
+impl RepositoryCache {
+    pub(super) fn show(&mut self, path: &Path, snapshot: Arc<Snapshot>) {
+        if self
+            .snapshot(path)
+            .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+        {
+            return;
+        }
+        self.visible = Some((path.to_owned(), snapshot));
     }
 
     fn snapshot(&self, workspace: &Path) -> Option<&Arc<Snapshot>> {
@@ -107,15 +127,17 @@ impl RepositoryCard {
     pub(super) fn is_loading(&self, path: &PathBuf) -> bool {
         self.queries.is_loading(path)
     }
+}
 
-    pub(super) fn invalidate(&mut self, path: &PathBuf) {
-        self.activity_refresh = None;
-        self.queries.invalidate(path);
+impl Launcher {
+    pub(super) fn invalidate_repositories(&mut self, path: &PathBuf) {
+        self.repository_card.activity_refresh = None;
+        self.server.git.repositories.queries.invalidate(path);
     }
 }
 
 #[derive(Default)]
-struct Snapshot {
+pub(super) struct Snapshot {
     rows: Vec<Row>,
     incomplete: bool,
     // Older daemons support task-level Git operations only. Keep the root
@@ -190,7 +212,7 @@ impl Snapshot {
         }
     }
 
-    fn load(workspace: launcher_client::WorkspaceClient, cwd: PathBuf) -> Self {
+    pub(super) fn load(workspace: launcher_client::WorkspaceClient, cwd: PathBuf) -> Self {
         match workspace.request(WorkspaceOperation::InspectBranches {
             cwd: cwd.clone(),
             recursive: Some(true),
@@ -251,7 +273,9 @@ fn tree_rows(cwd: &Path, entries: Vec<Repository>) -> Vec<Row> {
 impl Launcher {
     fn legacy_workspace_checkout(&self, path: &Path) -> Option<&Path> {
         let root = self
-            .repository_card
+            .server
+            .git
+            .repositories
             .snapshot(path)?
             .legacy_checkout
             .as_deref()?;
@@ -260,14 +284,15 @@ impl Launcher {
 
     pub(super) fn toggle_pinned_repository(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if let Some(index) = self
+            .server
             .state
             .pinned_repositories
             .iter()
             .position(|path| path == &root)
         {
-            self.state.pinned_repositories.remove(index);
+            self.server.state.pinned_repositories.remove(index);
         } else {
-            self.state.pinned_repositories.push(root);
+            self.server.state.pinned_repositories.push(root);
         }
         self.save();
         cx.notify();
@@ -279,7 +304,7 @@ impl Launcher {
         self.workspace_has_checkout()
             || self
                 .selected_workspace_path()
-                .and_then(|path| self.repository_card.snapshot(path))
+                .and_then(|path| self.server.git.repositories.snapshot(path))
                 .is_some_and(|snapshot| snapshot.has_repositories())
     }
 
@@ -287,22 +312,11 @@ impl Launcher {
     /// didn't produce an agent activity. Don't restart an in-flight scan.
     pub(super) fn refresh_revealed_repositories(&mut self) {
         if let Some(path) = self.selected_workspace_path().map(Path::to_owned)
-            && !self.repository_card.is_loading(&path)
+            && !self.server.git.repositories.is_loading(&path)
         {
-            self.branch_snapshots.invalidate(&path);
-            self.repository_card.invalidate(&path);
+            self.server.git.branch_snapshots.invalidate(&path);
+            self.invalidate_repositories(&path);
         }
-    }
-
-    fn show_repository_snapshot(&mut self, path: &Path, snapshot: Arc<Snapshot>) {
-        let card = &mut self.repository_card;
-        if card
-            .snapshot(path)
-            .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
-        {
-            return;
-        }
-        card.visible = Some((path.to_owned(), snapshot));
     }
 
     /// Review and the card share a single in-flight discovery per workspace.
@@ -311,33 +325,39 @@ impl Launcher {
         path: &PathBuf,
         cx: &mut Context<Self>,
     ) -> bool {
-        let card = &mut self.repository_card;
+        let card = &mut self.server.git.repositories;
         let query = card.requests.read(&mut card.queries, path);
         let refreshing = !matches!(query, Query::Ready(_));
         match query {
             Query::Missing(token) => {
-                let daemon = self.daemon.clone();
+                let source = self.server.applied_connection();
+                let workspace = launcher_client::WorkspaceClient::new(source.client.clone());
                 let path = path.clone();
                 let cwd = path.clone();
                 cx.spawn(async move |launcher, cx| {
                     let snapshot = cx
                         .background_executor()
-                        .spawn(async move {
-                            let workspace = launcher_client::WorkspaceClient::new(daemon.client());
-                            Snapshot::load(workspace, cwd)
-                        })
+                        .spawn(async move { Snapshot::load(workspace, cwd) })
                         .await;
                     let _ = launcher.update(cx, |this, cx| {
-                        let deferred = this.repository_card.requests.finish(&token);
-                        if this.repository_card.queries.fulfill(token, snapshot)
+                        if !this.server.accepts(&source) {
+                            return;
+                        }
+                        let deferred = this.server.git.repositories.requests.finish(&token);
+                        if this
+                            .server
+                            .git
+                            .repositories
+                            .queries
+                            .fulfill(token, snapshot)
                             && this
                                 .selected_workspace_path()
                                 .or_else(|| this.selected_project().map(|p| p.path.as_path()))
                                 == Some(path.as_path())
                         {
-                            if let Some(result) = this.repository_card.queries.peek(&path) {
+                            if let Some(result) = this.server.git.repositories.queries.peek(&path) {
                                 let empty = !result.incomplete && !result.has_repositories();
-                                this.show_repository_snapshot(&path, result);
+                                this.server.git.repositories.show(&path, result);
                                 this.review_repositories_ready(&path, empty, cx);
                             }
                             cx.notify();
@@ -356,7 +376,7 @@ impl Launcher {
                 })
                 .detach();
             }
-            Query::Ready(snapshot) => self.show_repository_snapshot(path, snapshot),
+            Query::Ready(snapshot) => card.show(path, snapshot),
             Query::Pending => {}
         }
         refreshing
@@ -385,7 +405,7 @@ impl Launcher {
         let (path, refreshing) = self.request_workspace_repositories(cx)?;
         // Keep the previous results while refreshing, but never reuse another
         // workspace's tree (including when switching to a projectless draft).
-        let card = &self.repository_card;
+        let card = &self.server.git.repositories;
         let snapshot = card.snapshot(&path)?.clone();
         let legacy = if snapshot.has_repositories() {
             None
@@ -405,6 +425,7 @@ impl Launcher {
             && snapshot.rows[0].path.as_ref() == path.to_string_lossy().as_ref()
             && snapshot.rows[0].status.is_some();
         let prefix = site.slot_prefix();
+        let server = self.server.key();
         let refresh_path = path.clone();
         let refresh = icon_button(
             SharedString::from(format!("{prefix}-refresh-repositories")),
@@ -418,10 +439,10 @@ impl Launcher {
         .tooltip(tr!("repositories.refresh"))
         .disabled(refreshing)
         .on_activation(cx, move |this, _, cx| {
-            if !refreshing {
+            if !refreshing && this.server.key() == server {
                 // The title bar and footer share a separate branch query.
-                this.branch_snapshots.invalidate(&refresh_path);
-                this.repository_card.invalidate(&refresh_path);
+                this.server.git.branch_snapshots.invalidate(&refresh_path);
+                this.invalidate_repositories(&refresh_path);
                 cx.notify();
             }
         });
@@ -533,7 +554,7 @@ impl Launcher {
                     .child(refresh),
             );
             let expanded = card.expanded.get(&site) == Some(&path);
-            let display = snapshot.card_rows(&self.state.pinned_repositories, expanded);
+            let display = snapshot.card_rows(&self.server.state.pinned_repositories, expanded);
             let row_height = sp(62.0).to_pixels(rem).ceil();
             let build_pin = |this: &Self, row: &Row, pinned: bool, cx: &mut Context<Self>| {
                 let root = row.root.clone();
@@ -556,7 +577,9 @@ impl Launcher {
                     .tooltip(tip)
                     .child(icon("icons/pin.svg", 13.0, glyph_color))
                     .on_activation(cx, move |this, _, cx| {
-                        this.toggle_pinned_repository(root.clone(), cx);
+                        if this.server.key() == server {
+                            this.toggle_pinned_repository(root.clone(), cx);
+                        }
                     })
             };
 
@@ -606,10 +629,17 @@ impl Launcher {
                 .child(icon(glyph, 14.0, theme.text_secondary))
                 .child(label)
                 .on_activation(cx, move |this, _, cx| {
+                    if this.server.key() != server {
+                        return;
+                    }
                     if expanded {
-                        this.repository_card.expanded.remove(&site);
+                        this.server.git.repositories.expanded.remove(&site);
                     } else {
-                        this.repository_card.expanded.insert(site, path.clone());
+                        this.server
+                            .git
+                            .repositories
+                            .expanded
+                            .insert(site, path.clone());
                     }
                     cx.notify();
                 });

@@ -81,12 +81,16 @@ impl HostImages {
         if self.client.same_connection(client) {
             return false;
         }
-        for source in self.cached.borrow_mut().drain(..) {
-            cx.remove_asset::<HostImage>(&source);
-        }
+        self.clear(cx);
         *self = Self::new(client.clone());
         true
     }
+    pub(crate) fn clear(&self, cx: &mut App) {
+        for source in self.cached.borrow_mut().drain(..) {
+            cx.remove_asset::<HostImage>(&source);
+        }
+    }
+
     pub(crate) fn scope(&self, root: &Path, base: Option<PathBuf>) -> ImageScope {
         ImageScope {
             images: self.clone(),

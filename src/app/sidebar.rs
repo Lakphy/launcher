@@ -572,8 +572,8 @@ impl Launcher {
         let menu = self.menu_handle("sidebar-options", cx);
         let menu_open = menu.is_open();
         let weak = cx.entity().downgrade();
-        let grouping = self.state.sidebar_grouping;
-        let ordering = self.state.sidebar_ordering;
+        let grouping = self.device.read().sidebar_grouping;
+        let ordering = self.device.read().sidebar_ordering;
         let options = dropdown_menu(
             icon_button("sidebar-options", "icons/list-filter.svg", theme)
                 .track_focus(menu.trigger_focus())
@@ -709,7 +709,8 @@ impl Launcher {
     }
 
     pub(super) fn prepare_desktop_update(&mut self, install: Option<Uuid>, cx: &mut Context<Self>) {
-        if self.update_check_pending || self.quit_check_pending || self.child_drain.is_some() {
+        let exit = &cx.global::<Desktop>().exit;
+        if exit.checking || exit.child_drain.is_some() {
             #[cfg(target_os = "macos")]
             if let Some(id) = install
                 && let Some(updater) = cx
@@ -720,13 +721,11 @@ impl Launcher {
             }
             return;
         }
-        self.capture_and_save_current_composer_draft(cx);
-        if self.daemon.is_remote() {
+        let Some(daemon) = self.exit_plan(cx).child else {
             self.install_checked_update(install, Vec::new(), None, cx);
             return;
-        }
-        self.update_check_pending = true;
-        let daemon = self.daemon.clone();
+        };
+        cx.global_mut::<Desktop>().exit.checking = true;
         cx.spawn(async move |this, cx| {
             let (blockers, reservation) = cx
                 .background_executor()
@@ -743,9 +742,8 @@ impl Launcher {
                 })
                 .await
                 .unwrap_or_else(|_| (vec![tr!("quit.daemon_unknown")], None));
+            cx.update(|cx| cx.global_mut::<Desktop>().exit.checking = false);
             let _ = this.update(cx, |this, cx| {
-                this.update_check_pending = false;
-                this.capture_and_save_current_composer_draft(cx);
                 this.install_checked_update(install, blockers, reservation, cx);
             });
         })
@@ -762,7 +760,7 @@ impl Launcher {
         if install.is_none() && self.updater_status != crate::updater::UpdateStatus::Available {
             return;
         }
-        let allowed = !self.has_unsynced_work() && blockers.is_empty();
+        let allowed = !self.exit_plan(cx).pending() && blockers.is_empty();
         if !allowed {
             let mut message = tr!("daemon.service_busy");
             if !blockers.is_empty() {
@@ -782,7 +780,7 @@ impl Launcher {
                 allowed && updater.install_available_update()
             });
         if started {
-            self.child_drain = reservation;
+            cx.global_mut::<Desktop>().exit.child_drain = reservation;
             self.updater_status = crate::updater::UpdateStatus::Updating;
             self.reset_updater_button_animation();
             cx.notify();
@@ -922,25 +920,26 @@ impl Launcher {
     /// The render path only computes an allocation-free source fingerprint;
     /// collection building and daemon requests happen once when that moves.
     fn ensure_sidebar_branch_labels(&self, cx: &mut Context<Self>) {
-        if self.state.sidebar_grouping != SidebarGrouping::Project {
+        if self.device.read().sidebar_grouping != SidebarGrouping::Project {
             return;
         }
 
         let mut fingerprint = 0xb4a7_c4e5_51de_ba11;
-        for session in &self.state.sessions {
+        for session in &self.server.state.sessions {
             if session.has_started() && matches!(&session.workspace, SessionWorkspace::Local) {
                 fingerprint = mix_uuid(fingerprint, session.id);
                 fingerprint = mix_uuid(fingerprint, session.project_id);
             }
         }
-        for project in &self.state.projects {
+        for project in &self.server.state.projects {
             fingerprint = mix_uuid(fingerprint, project.id);
         }
-        let Some(generation) = self.sidebar_branch_scan.begin(fingerprint) else {
+        let Some(generation) = self.server.git.sidebar_branch_scan.begin(fingerprint) else {
             return;
         };
 
         let local_project_ids = self
+            .server
             .state
             .sessions
             .iter()
@@ -950,6 +949,7 @@ impl Launcher {
             .map(|session| session.project_id)
             .collect::<HashSet<_>>();
         let paths = self
+            .server
             .state
             .projects
             .iter()
@@ -958,18 +958,18 @@ impl Launcher {
             .map(|project| project.path.clone())
             .collect::<HashSet<_>>();
         if paths.is_empty() {
-            self.sidebar_branch_scan.finish(generation);
-            self.sidebar_branch_labels.borrow_mut().clear();
+            self.server.git.sidebar_branch_scan.finish(generation);
+            self.server.git.sidebar_branch_labels.borrow_mut().clear();
             return;
         }
 
-        let current = self.sidebar_branch_scan.generation.clone();
-        let daemon = self.daemon.clone();
+        let current = self.server.git.sidebar_branch_scan.generation.clone();
+        let source = self.server.applied_connection();
+        let workspace = launcher_client::WorkspaceClient::new(source.client.clone());
         cx.spawn(async move |launcher, cx| {
             let labels = cx
                 .background_executor()
                 .spawn(async move {
-                    let workspace = launcher_client::WorkspaceClient::new(daemon.client());
                     let mut labels = HashMap::new();
                     for path in paths {
                         if current.load(Ordering::Relaxed) != generation {
@@ -994,11 +994,14 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                if !launcher.sidebar_branch_scan.finish(generation) {
+                if !launcher.server.accepts(&source) {
+                    return;
+                }
+                if !launcher.server.git.sidebar_branch_scan.finish(generation) {
                     cx.notify();
                     return;
                 }
-                *launcher.sidebar_branch_labels.borrow_mut() = labels
+                *launcher.server.git.sidebar_branch_labels.borrow_mut() = labels
                     .into_iter()
                     .map(|(path, branch)| (path, SharedString::from(branch)))
                     .collect();
@@ -1009,7 +1012,7 @@ impl Launcher {
     }
 
     pub(super) fn cache_sidebar_branch_label(&self, path: &Path, branch: Option<&str>) {
-        let mut labels = self.sidebar_branch_labels.borrow_mut();
+        let mut labels = self.server.git.sidebar_branch_labels.borrow_mut();
         if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
             labels.insert(path.to_path_buf(), SharedString::from(branch.to_owned()));
         } else {
@@ -1038,7 +1041,7 @@ impl Launcher {
             && let Some(session_id) = self
                 .pending_session_activation
                 .map(|pending| pending.session_id)
-                .or(self.state.selected_session)
+                .or(self.server.state.selected_session)
         {
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
@@ -1046,7 +1049,7 @@ impl Launcher {
                     let selected_session = this
                         .pending_session_activation
                         .map(|pending| pending.session_id)
-                        .or(this.state.selected_session);
+                        .or(this.server.state.selected_session);
                     if selected_session == Some(session_id) {
                         this.reveal_sidebar_session(session_id);
                         cx.notify();
@@ -1095,7 +1098,7 @@ impl Launcher {
             .flex()
             .flex_col()
             .when(
-                self.state.sidebar_grouping == SidebarGrouping::Project,
+                self.device.read().sidebar_grouping == SidebarGrouping::Project,
                 |body| body.child(self.render_sidebar_history_label(cx)),
             )
             .child(history)
@@ -1124,26 +1127,26 @@ impl Launcher {
         let mut fingerprint = mix(0x51de_ba5e_5eed_c0de, today.num_days_from_ce() as u64);
         fingerprint = mix(
             fingerprint,
-            match self.state.sidebar_grouping {
+            match self.device.read().sidebar_grouping {
                 SidebarGrouping::Project => 1,
                 SidebarGrouping::Updated => 2,
             },
         );
         fingerprint = mix(
             fingerprint,
-            match self.state.sidebar_ordering {
+            match self.device.read().sidebar_ordering {
                 SidebarOrdering::Newest => 1,
                 SidebarOrdering::Oldest => 2,
             },
         );
         fingerprint = sidebar_index_fingerprint(
             fingerprint,
-            &self.state.sessions,
-            &self.state.projects,
-            self.state.sidebar_grouping,
+            &self.server.state.sessions,
+            &self.server.state.projects,
+            self.device.read().sidebar_grouping,
             now,
         );
-        if self.state.sidebar_grouping == SidebarGrouping::Project {
+        if self.device.read().sidebar_grouping == SidebarGrouping::Project {
             // A map has no stable iteration order; combine order-independently.
             let revealed =
                 self.sidebar_project_reveal_counts
@@ -1179,17 +1182,19 @@ impl Launcher {
     /// Snapshot the session history as a flat list of lightweight rows under
     /// the current grouping and ordering preferences.
     fn sidebar_rows(&self, today: NaiveDate, now: u64) -> SidebarSnapshot {
-        let mut snapshot = SidebarSnapshot::indexed(&self.state.sessions, &self.state.projects);
+        let mut snapshot =
+            SidebarSnapshot::indexed(&self.server.state.sessions, &self.server.state.projects);
         let mut sorted_sessions = self
+            .server
             .state
             .sessions
             .iter()
             .filter(|session| session.has_started())
             .collect::<Vec<_>>();
-        sort_sidebar_sessions(&mut sorted_sessions, self.state.sidebar_ordering);
+        sort_sidebar_sessions(&mut sorted_sessions, self.device.read().sidebar_ordering);
 
         let mut rows = Vec::new();
-        match self.state.sidebar_grouping {
+        match self.device.read().sidebar_grouping {
             SidebarGrouping::Updated => {
                 let mut grouped_sessions: [Vec<Uuid>; 6] = std::array::from_fn(|_| Vec::new());
                 for session in sorted_sessions {
@@ -1198,7 +1203,7 @@ impl Launcher {
                     .push(session.id);
                 }
                 let mut groups = SessionDateGroup::ALL;
-                if self.state.sidebar_ordering == SidebarOrdering::Oldest {
+                if self.device.read().sidebar_ordering == SidebarOrdering::Oldest {
                     groups.reverse();
                 }
                 for date_group in groups {
@@ -1226,6 +1231,7 @@ impl Launcher {
                     .map(|session| (session.id, sidebar_session_timestamp(session)))
                     .collect::<HashMap<_, _>>();
                 let projectless_project_ids = self
+                    .server
                     .state
                     .projects
                     .iter()
@@ -1312,7 +1318,7 @@ impl Launcher {
                 // The first date header sits at row 0; project grouping hosts
                 // the same actions on the history label.
                 let show_header_actions =
-                    self.state.sidebar_grouping == SidebarGrouping::Updated && index == 0;
+                    self.device.read().sidebar_grouping == SidebarGrouping::Updated && index == 0;
                 self.render_sidebar_group_header(
                     snapshot,
                     group,
@@ -1342,12 +1348,12 @@ impl Launcher {
     ) -> Option<CollapsedGroupAttention> {
         let mut attention = None;
         for &id in snapshot.collapsed_members.get(&group)? {
-            let Some(session) = snapshot.session(&self.state.sessions, id) else {
+            let Some(session) = snapshot.session(&self.server.state.sessions, id) else {
                 continue;
             };
             let selected = self.active_page.is_none()
                 && sidebar_session_selected(
-                    self.state.selected_session,
+                    self.server.state.selected_session,
                     self.pending_session_activation
                         .map(|pending| pending.session_id),
                     session.id,
@@ -1391,7 +1397,7 @@ impl Launcher {
         let label = match group {
             SidebarGroup::Updated(group) => group.label(),
             SidebarGroup::Project(project_id) => snapshot
-                .project(&self.state.projects, project_id)
+                .project(&self.server.state.projects, project_id)
                 .map(Project::display_name)
                 .unwrap_or_else(|| tr!("project.no_project_name")),
             SidebarGroup::Projectless => tr!("project.no_project_name"),
@@ -1674,31 +1680,31 @@ impl Launcher {
     }
 
     fn set_sidebar_grouping(&mut self, grouping: SidebarGrouping, cx: &mut Context<Self>) {
-        if self.state.sidebar_grouping == grouping {
+        if self.device.read().sidebar_grouping == grouping {
             return;
         }
-        self.state.sidebar_grouping = grouping;
+        self.device.edit().sidebar_grouping = grouping;
         self.sidebar_rows_fingerprint.set(None);
-        self.sidebar_branch_scan.invalidate();
+        self.server.git.sidebar_branch_scan.invalidate();
         self.sidebar_list_state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: Pixels::ZERO,
         });
-        self.save();
+        self.save_device_preferences();
         cx.notify();
     }
 
     fn set_sidebar_ordering(&mut self, ordering: SidebarOrdering, cx: &mut Context<Self>) {
-        if self.state.sidebar_ordering == ordering {
+        if self.device.read().sidebar_ordering == ordering {
             return;
         }
-        self.state.sidebar_ordering = ordering;
+        self.device.edit().sidebar_ordering = ordering;
         self.sidebar_rows_fingerprint.set(None);
         self.sidebar_list_state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: Pixels::ZERO,
         });
-        self.save();
+        self.save_device_preferences();
         cx.notify();
     }
 
@@ -1709,6 +1715,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let Some(title) = self
+            .server
             .state
             .sessions
             .iter()
@@ -1760,12 +1767,12 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current(cx);
-        let Some(session) = snapshot.session(&self.state.sessions, session_id) else {
+        let Some(session) = snapshot.session(&self.server.state.sessions, session_id) else {
             return div().into_any_element();
         };
         let selected = self.active_page.is_none()
             && sidebar_session_selected(
-                self.state.selected_session,
+                self.server.state.selected_session,
                 self.pending_session_activation
                     .map(|pending| pending.session_id),
                 session_id,
@@ -1777,8 +1784,8 @@ impl Launcher {
         let unread = session.status == SessionStatus::Idle
             && !selected
             && self.is_session_unread(session_id);
-        let project = snapshot.project(&self.state.projects, session.project_id);
-        let grouped_by_project = self.state.sidebar_grouping == SidebarGrouping::Project;
+        let project = snapshot.project(&self.server.state.projects, session.project_id);
+        let grouped_by_project = self.device.read().sidebar_grouping == SidebarGrouping::Project;
         let left_padding = if grouped_by_project {
             SIDEBAR_GROUP_CHILD_PADDING
         } else {
@@ -1792,7 +1799,9 @@ impl Launcher {
                         return None;
                     }
                     project.and_then(|project| {
-                        self.sidebar_branch_labels
+                        self.server
+                            .git
+                            .sidebar_branch_labels
                             .borrow()
                             .get(&project.path)
                             .cloned()

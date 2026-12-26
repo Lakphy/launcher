@@ -492,7 +492,10 @@ const TRAFFIC_LIGHT_INSET: f32 = crate::ui::tokens::size::MACOS_TRAFFIC_LIGHT_IN
 /// When that display is gone the same offsets re-anchor on the primary
 /// display, and the origin is clamped so the titlebar stays grabbable after
 /// any display change.
-fn restored_window_placement(cx: &App) -> (WindowBounds, Option<gpui::DisplayId>) {
+fn restored_window_placement(
+    cx: &App,
+    saved: Option<crate::persistence::PersistedWindowState>,
+) -> (WindowBounds, Option<gpui::DisplayId>) {
     let centered = |cx: &App| {
         (
             WindowBounds::Windowed(Bounds::centered(
@@ -503,7 +506,7 @@ fn restored_window_placement(cx: &App) -> (WindowBounds, Option<gpui::DisplayId>
             None,
         )
     };
-    let Some(saved) = crate::persistence::load_window_state().filter(|saved| {
+    let Some(saved) = saved.filter(|saved| {
         [saved.x, saved.y, saved.width, saved.height]
             .iter()
             .all(|value| value.is_finite())
@@ -546,11 +549,7 @@ trait LauncherApplicationExt {
 impl LauncherApplicationExt for Application {
     fn with_main_window_reopen(self) -> Self {
         self.on_reopen(|cx| {
-            if let Some(window) = cx.windows().into_iter().next() {
-                window
-                    .update(cx, |_, window, _| window.activate_window())
-                    .ok();
-            }
+            app::Desktop::reopen(cx);
             cx.activate(true);
         });
         self
@@ -564,14 +563,14 @@ pub fn run() {
 pub fn run_with_daemon_token(token: Option<String>) {
     launcher_diagnostics::start("desktop", env!("CARGO_PKG_VERSION"));
     let started = std::time::Instant::now();
-    let daemon = crate::daemon::start_process(token).unwrap_or_else(|error| {
+    let (application, desktop) = app::Desktop::start(token).unwrap_or_else(|error| {
         launcher_diagnostics::failed("daemon.start_failed", error.root_cause());
         // Startup is already fatal and there is no event loop to drain on exit.
         launcher_diagnostics::flush();
         panic!("failed to start launcher-daemon: {error:#}")
     });
     let mut event = launcher_diagnostics::Event::new("desktop.supervisor_ready");
-    event.source = Some(if daemon.is_remote() {
+    event.source = Some(if desktop.is_remote() {
         "remote"
     } else {
         "local"
@@ -609,20 +608,8 @@ pub fn run_with_daemon_token(token: Option<String>) {
             });
             cx.on_action(|_: &About, _| crate::platform::show_about_panel());
 
-            // Unlike AppKit, Linux has no Dock activation path that can
-            // restore a hidden last window. Follow Zed's GPUI precedent and
-            // terminate when the final window closes.
-            #[cfg(not(target_os = "macos"))]
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            let (window_bounds, display_id) = restored_window_placement(cx);
-            let launcher_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-            let launcher_out = launcher_slot.clone();
+            let (window_bounds, display_id) = restored_window_placement(cx, desktop.window_state());
+            application.install(cx);
             let open_window = cx.open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
@@ -659,20 +646,13 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 },
                 move |window, cx| {
                     crate::platform::configure_main_window_close_behavior(window, cx);
-                    let launcher = Launcher::new(window, cx, daemon);
-                    *launcher_slot.borrow_mut() = Some(launcher.clone());
+                    let launcher = Launcher::new(window, cx, desktop);
                     #[cfg(not(target_os = "macos"))]
                     {
                         let view = launcher.downgrade();
                         window.on_window_should_close(cx, move |window, cx| {
-                            view.update(cx, |launcher, cx| {
-                                if launcher.can_close_immediately() {
-                                    return true;
-                                }
-                                launcher.request_quit(window, cx);
-                                false
-                            })
-                            .unwrap_or(true)
+                            view.update(cx, |launcher, cx| launcher.should_close(window, cx))
+                                .unwrap_or(true)
                         });
                     }
                     let composer_focus = launcher.read(cx).composer_focus(cx);
@@ -696,11 +676,7 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     })
                     .expect("failed to open Launcher window");
                 cx.update(|cx| {
-                    let launcher = launcher_out
-                        .borrow_mut()
-                        .take()
-                        .expect("Launcher entity initialized during open_window");
-                    main_window_opened(window, launcher, updater_available, started, cx);
+                    main_window_opened(window, updater_available, started, cx);
                 });
             })
             .detach();
@@ -710,42 +686,10 @@ pub fn run_with_daemon_token(token: Option<String>) {
 
 fn main_window_opened(
     window: gpui::WindowHandle<gpui_component::Root>,
-    launcher: gpui::Entity<Launcher>,
     updater_available: bool,
     started: std::time::Instant,
     cx: &mut App,
 ) {
-    let quit_launcher = launcher.clone();
-    cx.on_action(move |_: &Quit, cx| {
-        if window
-            .update(cx, |_, window, cx| {
-                quit_launcher.update(cx, |launcher, cx| launcher.request_quit(window, cx))
-            })
-            .is_err()
-        {
-            cx.quit();
-        }
-    });
-    cx.on_system_notification_response({
-        let window = window;
-        let launcher = launcher.clone();
-        move |response, cx| {
-            let Some(session_id) = crate::app::task_id_from_notification_tag(&response.tag) else {
-                return;
-            };
-            window
-                .update(cx, |_, window, cx| {
-                    launcher.update(cx, |launcher, cx| {
-                        launcher.open_task_from_notification(session_id, cx);
-                    });
-                    window.activate_window();
-                    cx.activate(true);
-                })
-                .ok();
-            cx.dismiss_system_notification(&response.tag).detach();
-        }
-    });
-
     window
         .update(cx, |_, window, cx| {
             crate::platform::configure_sidebar_material(

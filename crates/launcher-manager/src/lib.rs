@@ -74,38 +74,7 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
 }
 
-/// Refuse links, devices and credentials readable by other users. Validate the
-/// open descriptor so checks and reads apply to the same file.
-pub fn read_private(path: &Path) -> Result<Vec<u8>> {
-    let mut options = fs::File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .context("could not open profile or token file")?;
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "expected a regular file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid takes no arguments and has no preconditions.
-        ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
-            "profile and token files must be owner-only (chmod 600)"
-        );
-    }
-    let mut contents = Vec::new();
-    file.take(16385).read_to_end(&mut contents)?;
-    ensure!(
-        contents.len() <= 16384,
-        "profile or token file is too large"
-    );
-    Ok(contents)
-}
+pub use launcher_client::profiles::read_private;
 
 pub fn digest(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;

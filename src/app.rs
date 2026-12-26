@@ -52,7 +52,8 @@ use crate::ui::tooltip::Tooltip;
 use crate::browser::BrowserView;
 use crate::persistence::{
     ComposerDraftStore, ComposerDrafts, DEFAULT_RIGHT_PANEL_WIDTH, DEFAULT_SIDEBAR_WIDTH,
-    PersistedState, PersistedWindowState, SidebarGrouping, SidebarOrdering, StateStore,
+    DevicePreferences, DeviceStore, PersistedState, PersistedWindowState, SidebarGrouping,
+    SidebarOrdering, StateStore,
 };
 use crate::query::{DiscoveryRequests, Query, QueryCache};
 use crate::review_diff::{Snapshot as ReviewDiffSnapshot, Source as ReviewDiffSource};
@@ -140,15 +141,7 @@ const STREAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(5);
 const MINIMUM_TOAST_RESUME_DURATION: Duration = Duration::from_millis(800);
 const TOAST_ANIMATION_DURATION: Duration = Duration::from_millis(150);
-const TASK_NOTIFICATION_TAG_PREFIX: &str = "launcher-task:";
-
-pub(crate) fn task_notification_tag(session_id: Uuid) -> String {
-    format!("{TASK_NOTIFICATION_TAG_PREFIX}{session_id}")
-}
-
-pub(crate) fn task_id_from_notification_tag(tag: &str) -> Option<Uuid> {
-    tag.strip_prefix(TASK_NOTIFICATION_TAG_PREFIX)?.parse().ok()
-}
+pub(crate) use registry::{Desktop, DesktopStartup};
 
 fn signal_event_pump(wake: &smol::channel::Sender<()>) {
     let _ = wake.try_send(());
@@ -671,6 +664,7 @@ struct PreparedSubmission {
 /// is still on the UI thread. `cwd` is replaced with the materialized
 /// worktree path by the background preparation task.
 struct DriverStartRequest {
+    source: server::Connection,
     session_id: Uuid,
     project_id: Uuid,
     expected_runtime_id: Option<Uuid>,
@@ -686,24 +680,6 @@ struct PreparedDriver {
     runtime_id: Uuid,
     handle: DriverHandle,
     events: Receiver<DriverEvent>,
-}
-
-struct RuntimeSnapshot {
-    runtime_id: Uuid,
-    // Older daemons omit the field. An explicit empty list clears controls.
-    challenges: Option<Vec<DriverEvent>>,
-}
-
-struct RemoteTaskStateSnapshot {
-    home_directory: Option<PathBuf>,
-    resync: HashSet<Uuid>,
-    runtimes: HashMap<Uuid, RuntimeSnapshot>,
-    source: Option<launcher_client::DaemonClient>,
-    drafts: Option<ComposerDrafts>,
-    started: Instant,
-    reconnected: bool,
-    projects: Vec<Project>,
-    sessions: Vec<AgentSession>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -844,7 +820,7 @@ struct RightPanelFileEditor {
     state: Entity<TextInput>,
     /// The host that supplied the disk baseline. A path and byte version
     /// alone cannot identify a file on two different machines.
-    source: Option<launcher_client::DaemonClient>,
+    source: Option<server::Connection>,
     host_changed: bool,
     /// A planned worktree initially displays the original project's files.
     /// A dirty buffer must never follow the task into a different checkout.
@@ -903,7 +879,10 @@ impl RightPanelSessionState {
         }
     }
 
-    fn take_or_closed(states: &mut HashMap<Uuid, Self>, session_id: Uuid) -> Self {
+    fn take_or_closed(
+        states: &mut HashMap<right_panel::PanelSession, Self>,
+        session_id: right_panel::PanelSession,
+    ) -> Self {
         states
             .remove(&session_id)
             .unwrap_or_else(|| Self::empty(false))
@@ -955,8 +934,8 @@ fn traits_choice(theme: Theme, label: String, is_default: bool, selected: bool) 
 
 #[derive(Clone, Copy, Debug)]
 enum PendingWindowCommand {
-    OpenCommitDialog(Option<Uuid>),
-    OpenBranchPicker(Option<Uuid>),
+    OpenCommitDialog(launcher_client::profiles::ServerKey, Option<Uuid>),
+    OpenBranchPicker(launcher_client::profiles::ServerKey, Option<Uuid>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1176,31 +1155,19 @@ impl Default for ActivityScrollViewport {
 }
 
 pub struct Launcher {
-    /// Owns the headless provider process for exactly as long as the desktop
-    /// app entity. Debug builds can replace it independently after a rebuild;
-    /// all live driver handles below are lightweight RPC proxies.
-    daemon: launcher_client::DaemonSupervisor,
+    // A workbench stays bound to this context throughout its lifetime.
+    server: server::ServerContext,
+    device: Rc<registry::Device>,
     /// Cached once at construction for the launcher-daemon settings connection URL;
     /// rendering must not query account or network configuration.
     daemon_hostname: String,
-    /// Session details currently being fetched from the daemon. Sidebar rows
-    /// stay usable while the selected transcript hydrates asynchronously.
-    session_hydrations: HashSet<Uuid>,
     /// Selection is committed only after this target's transcript arrives, so
     /// the currently visible task stays intact during daemon latency.
     pending_session_activation: Option<PendingSessionActivation>,
-    state: PersistedState,
-    store: StateStore,
-    /// Cached before rendering so path labels can abbreviate the home prefix
-    /// without consulting the environment or account database in a frame.
-    home_directory: Option<PathBuf>,
+    /// Invalidate an outstanding notification probe on a newer navigation.
+    pending_notification: Option<Uuid>,
     composer: Entity<ComposerInput>,
     user_input_answer: Entity<TextInput>,
-    /// Drafts are independent of transcript persistence: started tasks key by
-    /// session id, while blank New Task pages key by project id.
-    composer_drafts: ComposerDrafts,
-    composer_draft_store: ComposerDraftStore,
-    composer_draft_save_generation: u64,
     command_palette: command_palette::CommandPaletteUi,
     task_switcher: task_switcher::TaskSwitcherUi,
     model_search: Entity<TextInput>,
@@ -1208,9 +1175,6 @@ pub struct Launcher {
     daemon_origins_input: Entity<TextInput>,
     daemon_web_password_input: Entity<TextInput>,
     daemon_reconfigure_pending: bool,
-    quit_check_pending: bool,
-    update_check_pending: bool,
-    child_drain: Option<launcher_client::ChildDrain>,
     service: service::ServiceState,
     daemon_token_revealed: bool,
     page_focus: FocusHandle,
@@ -1230,107 +1194,11 @@ pub struct Launcher {
     updater_button_animation_from_width: f32,
     updater_button_animation_from_reveal: f32,
     updater_button_animation_generation: u64,
-    probes: Vec<ProviderProbe>,
-    provider_probe_tx: Sender<(launcher_client::DaemonClient, u64, ProviderProbe)>,
-    provider_probe_events: Receiver<(launcher_client::DaemonClient, u64, ProviderProbe)>,
-    provider_actions: HashMap<ProviderKind, ProviderAction>,
-    provider_update_progress: HashMap<ProviderKind, ProviderUpdateProgress>,
-    provider_model_discoveries: HashSet<ProviderKind>,
-    provider_model_discoveries_pending: HashMap<ProviderKind, u64>,
-    provider_catalog_generation: u64,
-    /// CLI version per provider, probed off-thread. Missing key means the
-    /// probe has not answered yet; `None` means it ran and found nothing.
-    provider_versions: HashMap<ProviderKind, Option<String>>,
-    provider_version_tx: Sender<(
-        launcher_client::DaemonClient,
-        u64,
-        ProviderKind,
-        Option<String>,
-    )>,
-    provider_version_events: Receiver<(
-        launcher_client::DaemonClient,
-        u64,
-        ProviderKind,
-        Option<String>,
-    )>,
-    /// Providers with a version probe in flight, so a re-detect cannot stack
-    /// a second subprocess on one that has not answered.
-    provider_version_probes_pending: HashSet<ProviderKind>,
-    /// Fast provider detection results from the daemon, including its cached
-    /// model catalog. Live discovery revalidates these probes afterward.
-    provider_detection_tx: Sender<(launcher_client::DaemonClient, u64, ProviderProbe)>,
-    provider_detection_events: Receiver<(launcher_client::DaemonClient, u64, ProviderProbe)>,
-    /// Providers the running re-detection has not answered for yet; empty
-    /// means no re-detection is in flight.
-    provider_detection_generation: u64,
-    provider_detection_remaining: usize,
-    /// When provider detection last completed, for the page's "Checked" label.
-    provider_detection_checked_at: Option<Instant>,
     /// State for the per-provider two-column settings page.
     provider_page: provider_page::ProviderPageState,
     /// Binary path override input shown on the active provider's General tab.
     provider_path_input: Entity<TextInput>,
-    /// Most recent live-reported slash commands keyed by `(provider, project_id)`
-    /// so ACP/Harness commands persist across drafts without bleeding across
-    /// unrelated projects, and empty updates clear retracted commands.
-    provider_reported_commands:
-        HashMap<(ProviderKind, Option<Uuid>), Vec<crate::model::ReportedCommand>>,
-    /// Sessions that have explicitly received a `DriverEvent::AvailableCommands`
-    /// update (including an empty list), distinguishing "retracted to empty"
-    /// from "not yet reported".
-    available_commands_received: HashSet<Uuid>,
-    /// Bumped whenever `provider_reported_commands` or session available commands
-    /// change, so provider-page caches invalidate cleanly.
-    provider_reported_commands_generation: u64,
-    computer_peer: launcher_client::DaemonClient,
-    computer_permissions: ComputerPermissions,
-    computer_permission_tx: Sender<(
-        launcher_client::DaemonClient,
-        Result<ComputerPermissions, String>,
-    )>,
-    computer_permission_events: Receiver<(
-        launcher_client::DaemonClient,
-        Result<ComputerPermissions, String>,
-    )>,
-    computer_permission_request_pending: bool,
     quota_page: quota::QuotaPage,
-    /// Account quota snapshots shared by settings and the composer.
-    plan_usage: HashMap<ProviderKind, crate::usage::PlanUsage>,
-    /// Why a provider's last fetch failed, kept alongside stale data for the
-    /// meter's tooltip. Cleared by that provider's next success.
-    plan_usage_error: HashMap<ProviderKind, String>,
-    plan_usage_tx: Sender<(
-        ProviderKind,
-        Uuid,
-        Result<Option<crate::usage::PlanUsage>, String>,
-    )>,
-    plan_usage_events: Receiver<(
-        ProviderKind,
-        Uuid,
-        Result<Option<crate::usage::PlanUsage>, String>,
-    )>,
-    plan_usage_pending: HashMap<ProviderKind, Uuid>,
-    /// Fetchable providers with no matching account credential. Unlike a
-    /// request failure, this hides the plan section until a later refresh
-    /// discovers a newly configured account.
-    plan_usage_unconfigured: HashSet<ProviderKind>,
-    /// When each provider's last fetch settled, successful or not — the
-    /// refresh backoff measures from here.
-    plan_usage_checked_at: HashMap<ProviderKind, std::time::SystemTime>,
-    plan_usage_received_at: HashMap<ProviderKind, i64>,
-    /// Providers whose turn settled since the last fetch, so the meters have
-    /// moved.
-    plan_usage_stale: HashSet<ProviderKind>,
-    /// The settings Usage page's snapshot: historical token/cost usage
-    /// scanned from provider transcripts off-thread. Frames read only this.
-    usage_history: Option<crate::usage_history::UsageHistory>,
-    /// The window a scan is currently in flight for, so a repeat request for
-    /// the same window coalesces while a changed window supersedes it.
-    usage_history_pending_for: Option<crate::usage_history::UsageWindow>,
-    /// Bumped per scan; a result from a superseded scan is discarded.
-    usage_history_generation: u64,
-    /// When the current snapshot landed, for the reopen-staleness check.
-    usage_history_scanned_at: Option<Instant>,
     usage_view: UsageViewMode,
     /// The selected window for the daily and project views; the statement
     /// view fixes its own.
@@ -1387,20 +1255,13 @@ pub struct Launcher {
     picker_preferences: host_picker::Preferences,
     host_images: md::host_image::HostImages,
     host_navigation: u64,
-    host_location: Option<(Uuid, String, usize, usize)>,
-    host_source: Option<(Uuid, String)>,
+    host_location: Option<(right_panel::PanelSession, String, usize, usize)>,
+    host_source: Option<(right_panel::PanelSession, String)>,
     project_picker_highlight: Option<usize>,
     project_picker_list_state: ListState,
     project_picker_row_cache: RefCell<Vec<Uuid>>,
     project_picker_scrollbar: Rc<ScrollbarState>,
     project_picker_matcher: RefCell<nucleo_matcher::Matcher>,
-    /// Git subprocess results per concrete workspace path. Render only reads
-    /// this in-memory cache; misses are fulfilled on the background executor.
-    branch_snapshots: QueryCache<PathBuf, Result<Option<BranchSnapshot>, String>>,
-    branch_requests: DiscoveryRequests<PathBuf>,
-    /// Stale-while-revalidate value for the selected path, avoiding label
-    /// flicker when app activation invalidates the query.
-    visible_branch_snapshot: Option<(PathBuf, BranchSnapshot)>,
     /// A deferred picker action must still belong to the session and checkout
     /// that opened the picker (including a draft's planned worktree).
     branch_picker_target: Option<branches::BranchPickerTarget>,
@@ -1410,20 +1271,6 @@ pub struct Launcher {
     goal_dialog: Option<goal_dialog::GoalDialogState>,
     goal_dialog_request: Option<goal_dialog::GoalDialogRequest>,
     pending_window_command: Option<PendingWindowCommand>,
-    /// Goal operations accepted before the session's runtime exists. Goals
-    /// attach to the provider thread, not to any turn, so `/goal` on a fresh
-    /// task starts the provider and these drain once it installs.
-    pending_goal_operations: HashMap<Uuid, Vec<crate::model::GoalOperation>>,
-    /// A goal or provider restart is starting a runtime without a prompt.
-    /// Submissions queue behind it so only one process owns the session.
-    promptless_runtime_starts: HashSet<Uuid>,
-    /// When each session's goal accounting was last reported. The chip adds
-    /// the wall clock since then while an active goal's turn runs, so elapsed
-    /// pursuit time ticks live the way the Codex CLI shows it.
-    goal_observed_at: HashMap<Uuid, Instant>,
-    /// Issued Git mutations outlive their modal. Dismissing the modal during
-    /// generation prevents a pending read from starting a write.
-    commit_operation: Option<commit_dialog::CommitOperationState>,
     /// Slash commands discovered per (provider, project root, CLI override).
     /// Filesystem and CLI probes live off the UI thread; frames read this cache.
     slash_commands: QueryCache<(ProviderKind, PathBuf, Option<String>), Vec<SlashCommand>>,
@@ -1446,8 +1293,6 @@ pub struct Launcher {
     /// has no `Context` to rebuild the drawn index itself.
     composer_sources_stale: bool,
     composer_autocomplete: autocomplete::AutocompleteUi,
-    /// Cancellable inline path imports, keyed by the stable tag id.
-    path_uploads: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     /// User-requested device saves. Only their names and cancellation flags
     /// are needed for the floating transfer controls.
     path_downloads: HashMap<Uuid, (SharedString, Arc<std::sync::atomic::AtomicBool>)>,
@@ -1459,48 +1304,10 @@ pub struct Launcher {
     /// one background fetch only when a visible row asks to render it; the
     /// desktop never creates another attachment file.
     remote_images: RefCell<HashMap<String, RemoteImageState>>,
-    /// Coalesced edge trigger for provider and background result queues. The
-    /// payloads stay in their typed channels; this channel only wakes the UI.
-    event_wake_tx: smol::channel::Sender<()>,
-    task_state_sync_tx: Sender<Result<RemoteTaskStateSnapshot, String>>,
-    task_state_sync_events: Receiver<Result<RemoteTaskStateSnapshot, String>>,
-    daemon_settings_sync_tx: Sender<(
-        launcher_client::DaemonClient,
-        launcher_client::DaemonSettings,
-    )>,
-    daemon_settings_sync_events: Receiver<(
-        launcher_client::DaemonClient,
-        launcher_client::DaemonSettings,
-    )>,
-    daemon_provider_config_tx: Sender<(launcher_client::DaemonClient, ProviderKind)>,
-    daemon_provider_config_events: Receiver<(launcher_client::DaemonClient, ProviderKind)>,
-    daemon_quota_tx: Sender<(launcher_client::DaemonClient, ProviderKind)>,
-    daemon_quota_events: Receiver<(launcher_client::DaemonClient, ProviderKind)>,
-    runtimes: HashMap<Uuid, SessionRuntime>,
-    runtime_attach_pending: HashSet<Uuid>,
-    runtime_attach_misses: HashMap<Uuid, u8>,
-    /// Provider-neutral session work which may remain live after a turn ends.
-    /// Runtime-only by design: providers reconcile their authoritative state
-    /// when the resident transport reconnects.
-    background_work: HashMap<Uuid, BackgroundWorkRegistry>,
-    last_background_work_tick: Instant,
-    /// Accepted submissions preparing their workspace and provider. Show a
-    /// spinner while this non-cancellable background work is in progress.
-    submission_preparations: HashMap<Uuid, ComposerSubmission>,
     /// First Escape press for the current turn. A matching second press stops
     /// the response; otherwise this returns to the ordinary Stop icon after a
     /// short timeout.
     escape_stop_confirmation: EscapeStopConfirmation,
-    /// Response fork target per source session while its provider-native
-    /// branch is being prepared off the UI thread.
-    /// A source can have only one in flight because Pi temporarily changes
-    /// its resident session while producing a branch.
-    response_fork_preparations: HashMap<Uuid, usize>,
-    /// Start queued follow-ups after the event drain returns the runtime
-    /// to the session map so the next turn can reuse it.
-    pending_queue_drains: Vec<Uuid>,
-    stream_state_dirty: bool,
-    last_stream_save: Instant,
     /// User expansion overrides keyed by persisted transcript block index.
     activities_expanded: HashMap<usize, bool>,
     /// Per-item disclosure overrides. Reasoning starts open while live; tool
@@ -1548,7 +1355,8 @@ pub struct Launcher {
     panel_resize_drag: Option<PanelResizeDrag>,
     /// Window-relative PiP position, independent of incoming preview frames.
     computer_use_preview_position: Option<gpui::Point<Pixels>>,
-    right_panel_session_states: HashMap<Uuid, RightPanelSessionState>,
+    editor_activity: editor_draft::EditorActivity,
+    right_panel_session_states: HashMap<right_panel::PanelSession, RightPanelSessionState>,
     right_panel_surfaces: Vec<RightPanelSurface>,
     right_panel_active_surface: Option<usize>,
     right_panel_review_width: Option<f32>,
@@ -1569,8 +1377,8 @@ pub struct Launcher {
     right_panel_diff_tree_scrollbar: Rc<ScrollbarState>,
     right_panel_editor_scroll_handle: ScrollHandle,
     right_panel_editor_scrollbar: Rc<ScrollbarState>,
-    /// Rendered-markdown preview of the visible file editor, cached per path.
-    file_preview_markdown: RefCell<Option<(String, MarkdownView)>>,
+    /// Rendered-markdown preview of the visible file editor, cached per editor entity.
+    file_preview_markdown: RefCell<Option<(gpui::EntityId, MarkdownView)>>,
     file_preview_selection: TranscriptSelection,
     file_preview_scroll_handle: ScrollHandle,
     file_preview_scrollbar: Rc<ScrollbarState>,
@@ -1589,18 +1397,19 @@ pub struct Launcher {
     right_panel_diff_loading: bool,
     right_panel_diff_error: Option<String>,
     right_panel_diff_generation: u64,
-    right_panel_diff_requests: DiscoveryRequests<PathBuf>,
+    right_panel_diff_requests: DiscoveryRequests<right_panel::PanelWorkspace>,
     right_panel_diff_selected_file: Option<usize>,
     right_panel_diff_expanded_paths: HashSet<String>,
     right_panel_diff_tree_rows: RefCell<Vec<right_panel::ReviewDiffTreeRow>>,
     right_panel_diff_tree_cursor: Option<usize>,
     /// The working tree as currently drawn. Held so a refresh can redraw the
     /// previous listing instead of blanking the panel.
+    right_panel_tree_workspace: Option<right_panel::PanelWorkspace>,
     right_panel_working_tree: Arc<Vec<right_panel::WorkingTreeEntry>>,
     /// Working tree per project path. Walking it is filesystem I/O and must
     /// never happen in a frame.
-    working_trees: QueryCache<PathBuf, Vec<right_panel::WorkingTreeEntry>>,
-    working_tree_requests: DiscoveryRequests<PathBuf>,
+    working_trees: QueryCache<right_panel::PanelWorkspace, Vec<right_panel::WorkingTreeEntry>>,
+    working_tree_requests: DiscoveryRequests<right_panel::PanelWorkspace>,
     /// Set when a turn finishes; the drain loop drops the workspace queries,
     /// since the event handler has no `Context` to refresh them itself.
     workspace_queries_stale: bool,
@@ -1650,10 +1459,6 @@ pub struct Launcher {
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<sidebar::SidebarSnapshot>>,
-    /// Branch labels for ordinary local project paths, resolved together on a
-    /// background executor so sidebar rows only read memory.
-    sidebar_branch_labels: RefCell<HashMap<PathBuf, SharedString>>,
-    sidebar_branch_scan: sidebar::SidebarBranchScan,
     transcript_row_kinds: RefCell<Vec<TranscriptRowKind>>,
     /// Recheck model inputs on the next render, even for same-length changes.
     transcript_rows_dirty: bool,
@@ -1679,9 +1484,6 @@ pub struct Launcher {
     /// separate virtual-list rows, so GPUI's ancestor-scoped `group_hover`
     /// cannot reveal them when a sibling response row is hovered.
     hovered_response_row: Option<(Uuid, TranscriptRowKind)>,
-    /// Clock for the idle-session sweep, so the check costs one comparison per
-    /// frame instead of a scan.
-    last_idle_session_sweep: Instant,
     transcript_anchor: Cell<Option<TranscriptAnchor>>,
     transcript_anchor_end_space: Rc<Cell<Pixels>>,
     transcript_anchor_following: Rc<Cell<bool>>,
@@ -1779,6 +1581,7 @@ mod composer;
 mod drafts;
 mod editor_draft;
 mod file_search;
+mod git_scope;
 mod goal_dialog;
 mod host_picker;
 mod host_preview;
@@ -1788,10 +1591,12 @@ mod provider_editors;
 mod provider_page;
 mod quit;
 mod quota;
+mod registry;
 mod render;
 mod repository_card;
 mod right_panel;
 mod runtime;
+mod server;
 mod service;
 mod sessions;
 mod settings;
@@ -1920,7 +1725,7 @@ impl Launcher {
             crate::updater::UpdaterEvent::StatusChanged(status) => {
                 self.updater_status = status;
                 if status != crate::updater::UpdateStatus::Updating {
-                    self.child_drain.take();
+                    cx.global_mut::<Desktop>().exit.child_drain.take();
                 }
                 self.reset_updater_button_animation();
             }
@@ -1929,24 +1734,29 @@ impl Launcher {
                 self.prepare_desktop_update(Some(id), cx);
             }
             crate::updater::UpdaterEvent::UpToDate => {
-                self.child_drain.take();
+                cx.global_mut::<Desktop>().exit.child_drain.take();
                 self.updater_status = crate::updater::UpdateStatus::Idle;
                 self.reset_updater_button_animation();
                 self.show_success_toast(tr!("updater.up_to_date"));
             }
             crate::updater::UpdaterEvent::Failed(error) => {
-                self.child_drain.take();
+                cx.global_mut::<Desktop>().exit.child_drain.take();
                 launcher_diagnostics::failure("updater.failed", &error);
                 self.updater_status = crate::updater::UpdateStatus::Idle;
                 self.reset_updater_button_animation();
                 self.show_toast(tr!("updater.failed", error = error));
             }
             #[cfg(target_os = "linux")]
-            crate::updater::UpdaterEvent::QuitAndInstall => {
-                // The helper has already validated both prefixes and now
-                // waits for GPUI's normal asynchronous quit hooks to finish
-                // saving drafts and window state before it swaps them.
-                cx.quit();
+            crate::updater::UpdaterEvent::QuitAndInstall(reply) => {
+                // Helper validation runs asynchronously. Another workbench may
+                // have acquired new edits since the initial install check.
+                let ready = !cx.global::<Desktop>().exit.checking && !self.exit_plan(cx).pending();
+                if reply.send(ready).is_ok() && ready {
+                    cx.quit();
+                } else {
+                    cx.global_mut::<Desktop>().exit.child_drain.take();
+                    self.show_warning_toast(tr!("daemon.service_busy"));
+                }
             }
         }
         cx.notify();
@@ -2000,7 +1810,8 @@ impl Launcher {
     /// stream events.
     fn schedule_time_label_wake(&self, cx: &mut Context<Self>) {
         let now = unix_time();
-        let target = next_time_label_change(&self.state.sessions, now).map(|seconds| now + seconds);
+        let target =
+            next_time_label_change(&self.server.state.sessions, now).map(|seconds| now + seconds);
         if self.time_label_wake.get() == target {
             return;
         }
@@ -2088,36 +1899,28 @@ impl Launcher {
         }
     }
 
-    pub fn new(
-        window: &mut Window,
-        cx: &mut App,
-        daemon: launcher_client::DaemonSupervisor,
-    ) -> Entity<Self> {
-        let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
-        let mut store = StateStore::remote(daemon.clone());
-        store.set_save_wake(event_wake_tx.clone());
-        let daemon_hostname = crate::daemon::local_hostname().unwrap_or_else(|| "this-mac".into());
-        let composer_draft_store = ComposerDraftStore::remote(daemon.clone());
-        let (composer_drafts, mut state) = if daemon.is_remote() {
-            (ComposerDrafts::default(), store.external_startup())
-        } else {
-            (
-                composer_draft_store.load().unwrap_or_else(|error| {
-                    launcher_diagnostics::failed("draft.load_failed", &error);
-                    ComposerDrafts::default()
-                }),
-                store.load_or_fresh(),
-            )
-        };
-        let home_directory = store.host_home();
-        state.apply_daemon_settings(daemon.settings());
-        crate::i18n::set_language(state.language);
+    pub(crate) fn new(window: &mut Window, cx: &mut App, desktop: DesktopStartup) -> Entity<Self> {
+        let DesktopStartup {
+            server,
+            startup,
+            device: shared_device,
+            daemon_hostname,
+            label,
+        } = desktop;
+        let server::Startup {
+            live_sessions: startup_live_session_ids,
+            wake: event_wake_events,
+            errors,
+        } = startup;
+        let state = &server.state;
+        let mut device = shared_device.edit();
         gpui_component::set_locale(&*rust_i18n::locale());
         // Chrome text is authored in `sp` rems against the default UI font
         // size, so the window's rem size *is* the UI font size setting.
-        let ui_font_size = launcher_client::persistence::sanitized_ui_font_size(state.ui_font_size);
+        let ui_font_size =
+            launcher_client::persistence::sanitized_ui_font_size(device.ui_font_size);
         window.set_rem_size(px(ui_font_size));
-        crate::theme::sync_gpui_component_font_sizes(ui_font_size, state.code_font_size, cx);
+        crate::theme::sync_gpui_component_font_sizes(ui_font_size, device.code_font_size, cx);
 
         let composer = cx.new(|cx| ComposerInput::new(window, cx).padding_x(px(14.0), cx));
         let user_input_answer = cx.new(|cx| {
@@ -2150,8 +1953,8 @@ impl Launcher {
                 .clear_on_escape()
                 .placeholder(tr!("input.search_projects"))
         });
-        let daemon_port = state.daemon_exposure.port.to_string();
-        let daemon_origins = state.daemon_exposure.allowed_origins_text();
+        let daemon_port = device.daemon_exposure.port.to_string();
+        let daemon_origins = device.daemon_exposure.allowed_origins_text();
         let daemon_port_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .tab_stop()
@@ -2201,119 +2004,44 @@ impl Launcher {
         let composer_toolbar = LauncherPane::new(Launcher::composer_toolbar_content, cx);
         let workspace_footer = LauncherPane::new(Launcher::workspace_footer_content, cx);
         let right_panel_pane = LauncherPane::new(Launcher::right_panel_pane_content, cx);
-        let sidebar_visible = state.sidebar_visible;
-        let right_panel_visible = state.right_panel_visible;
+        let sidebar_visible = device.sidebar_visible;
+        let right_panel_visible = device.right_panel_visible;
         let sidebar_width = sanitize_panel_width(
-            state.sidebar_width,
+            device.sidebar_width,
             DEFAULT_SIDEBAR_WIDTH,
             SIDEBAR_MIN_WIDTH,
             SIDEBAR_MAX_WIDTH,
         );
         let right_panel_width = sanitize_panel_width(
-            state.right_panel_width,
+            device.right_panel_width,
             DEFAULT_RIGHT_PANEL_WIDTH,
             RIGHT_PANEL_MIN_WIDTH,
             RIGHT_PANEL_MAX_WIDTH,
         );
-        state.sidebar_width = sidebar_width;
-        state.right_panel_width = right_panel_width;
+        device.sidebar_width = sidebar_width;
+        device.right_panel_width = right_panel_width;
         // First launch has no persisted frame yet; seed from the freshly
         // opened window so an immediate zoom or fullscreen still has a
         // floating frame to restore to. The bounds observer keeps it current
         // from here.
-        if state.window_state.is_none() {
-            state.window_state = Some(persisted_window_state(
+        if device.window_state.is_none() {
+            device.window_state = Some(persisted_window_state(
                 window.bounds(),
                 false,
                 window.display(cx).and_then(|display| display.uuid().ok()),
             ));
         }
         let initial_sidebar_width = if sidebar_visible { sidebar_width } else { 0.0 };
-        crate::theme::apply_theme_preference(state.theme, window, cx);
-        let mut startup_live_session_ids = state
-            .sessions
-            .iter()
-            .filter(|session| session.status.is_busy())
-            .map(|session| session.id)
-            .collect::<Vec<_>>();
-        if let Some(selected) = state.selected_session
-            && state
-                .sessions
-                .iter()
-                .find(|session| session.id == selected)
-                .is_some_and(AgentSession::has_started)
-            && !startup_live_session_ids.contains(&selected)
-        {
-            startup_live_session_ids.push(selected);
-        }
-        for session in &mut state.sessions {
-            session.migrate_legacy_state();
-            // A provider runtime belongs to the daemon and may still be
-            // streaming after this desktop process restarted. Leave its
-            // persisted projection intact until the background attachment
-            // check proves there is no live runtime to resume.
-            if session.status.is_busy() {
-                continue;
-            }
-            if session.status != SessionStatus::Idle {
-                session.status = SessionStatus::Idle;
-            }
-            if let Some(turn) = session
-                .turns
-                .last_mut()
-                .filter(|turn| turn.status == TurnStatus::Running)
-            {
-                turn.status = TurnStatus::Interrupted;
-                turn.completed_at = Some(unix_time());
-            }
-            for message in &mut session.messages {
-                message.streaming = false;
-            }
-            for block in &mut session.transcript_blocks {
-                block.activities.retain(|activity| {
-                    activity
-                        .reasoning
-                        .as_ref()
-                        .is_none_or(|reasoning| !reasoning.content.trim().is_empty())
-                });
-                for activity in &mut block.activities {
-                    activity.complete = true;
-                }
-            }
-            session
-                .transcript_blocks
-                .retain(|block| !block.activities.is_empty());
-        }
+        crate::theme::apply_theme_preference(device.theme, window, cx);
         let initial_composer_draft = state
             .selected_session
             .and_then(|selected| state.sessions.iter().find(|session| session.id == selected))
-            .and_then(|session| composer_drafts.get_for(session))
+            .and_then(|session| server.composer_drafts.get_for(session))
             .cloned()
             .unwrap_or_default();
         composer.update(cx, |input, cx| {
             input.set_path_draft(initial_composer_draft, cx)
         });
-        let probes = ProviderKind::ALL
-            .into_iter()
-            .map(|provider| ProviderProbe {
-                provider,
-                installed: false,
-                instance_id: None,
-                catalog_source: None,
-                path: None,
-                models: crate::model_catalog::fallback_models(provider),
-                agent_presets: crate::model_catalog::fallback_agent_presets(provider),
-            })
-            .collect::<Vec<_>>();
-        let (provider_probe_tx, provider_probe_events) = unbounded();
-        let (provider_version_tx, provider_version_events) = unbounded();
-        let (provider_detection_tx, provider_detection_events) = unbounded();
-        let (computer_permission_tx, computer_permission_events) = unbounded();
-        let (plan_usage_tx, plan_usage_events) = unbounded();
-        let (task_state_sync_tx, task_state_sync_events) = unbounded();
-        let (daemon_settings_sync_tx, daemon_settings_sync_events) = unbounded();
-        let (daemon_provider_config_tx, daemon_provider_config_events) = unbounded();
-        let (daemon_quota_tx, daemon_quota_events) = unbounded();
         let model_picker_tab = ModelPickerTab::Provider(
             state
                 .selected_session
@@ -2373,10 +2101,11 @@ impl Launcher {
         // GPUI's scene overlay plane is enabled lazily when the first browser
         // webview is actually created, avoiding an extra full-window GPU layer
         // on sessions that never use the built-in browser.
-        let (updater_status, updater_events) = cx
+        drop(device);
+        let updater_status = cx
             .try_global::<crate::updater::UpdaterState>()
             .and_then(|state| state.0.as_ref())
-            .map(|updater| (updater.status(), Some(updater.events())))
+            .map(|updater| updater.status())
             .unwrap_or_default();
         let entity = cx.new(|cx| {
             // A Launcher notification may carry a same-length edit or a refold.
@@ -2413,7 +2142,7 @@ impl Launcher {
             )
             .detach();
             let mut task_switcher = task_switcher::TaskSwitcherUi::new(task_switcher_focus);
-            if let Some(selected_session) = state.selected_session {
+            if let Some(selected_session) = server.state.selected_session {
                 task_switcher.record_access(selected_session);
             }
 
@@ -2426,25 +2155,9 @@ impl Launcher {
             })
             .detach();
 
-            if let Some(updater_events) = updater_events {
-                cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    while let Ok(event) = updater_events.recv().await {
-                        if this
-                            .update(cx, |this: &mut Self, cx| {
-                                this.handle_updater_event(event, cx)
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-
             cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
-                if this.state.theme == ThemePreference::System {
-                    crate::theme::apply_theme_preference(this.state.theme, window, cx);
+                if this.device.read().theme == ThemePreference::System {
+                    crate::theme::apply_theme_preference(this.device.read().theme, window, cx);
                     cx.notify();
                 }
             })
@@ -2457,6 +2170,7 @@ impl Launcher {
 
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 if window.is_window_active() {
+                    cx.global_mut::<Desktop>().focus(this.server.key());
                     if this.active_page.is_none()
                         && this.selected_session().is_some_and(|s| s.detail_loaded)
                     {
@@ -2544,56 +2258,6 @@ impl Launcher {
                     this.stage_pasted_attachments(event.0.clone(), cx);
                 },
             )
-            .detach();
-
-            // The last window can be gone before shutdown (Linux and
-            // Windows). App observers retain the root through the snapshot,
-            // whereas Context observers only keep a weak entity reference.
-            let root = cx.entity();
-            App::on_app_quit(cx, move |cx| {
-                root.update(cx, |this, cx| {
-                    launcher_diagnostics::Event::new("desktop.quit_requested").emit();
-                    if let Some(reservation) = this.child_drain.take() {
-                        reservation.commit();
-                    }
-                    this.capture_current_composer_draft(cx);
-                    this.composer_draft_save_generation =
-                        this.composer_draft_save_generation.saturating_add(1);
-                    let generation = this.composer_draft_save_generation;
-                    let flush = this
-                        .composer_draft_store
-                        .flush_on_quit(this.composer_drafts.clone(), generation);
-                    async move {
-                        if let Err(error) = flush.await {
-                            launcher_diagnostics::failed("draft.save_failed", &error);
-                        }
-                    }
-                })
-            })
-            .detach();
-
-            // GPUI waits for these concurrently. Fence intentional settings
-            // changes without sending the UI's potentially stale snapshot.
-            let settings = daemon.clone();
-            App::on_app_quit(cx, move |_| {
-                let flush = settings.flush_settings_on_quit();
-                async move {
-                    if let Err(error) = flush.await {
-                        launcher_diagnostics::failed("settings.save_failed", error.root_cause());
-                    }
-                }
-            })
-            .detach();
-
-            let root = cx.entity();
-            App::on_app_quit(cx, move |cx| {
-                let flush = root.update(cx, |this, _| this.store.flush_on_quit(&this.state));
-                async move {
-                    if let Err(error) = flush.await {
-                        launcher_diagnostics::failed("state.save_failed", &error);
-                    }
-                }
-            })
             .detach();
 
             // A changed query re-filters the picker rows and renumbers them,
@@ -2843,20 +2507,14 @@ impl Launcher {
             };
 
             Self {
-                host_images: md::host_image::HostImages::new(daemon.client()),
-                computer_peer: daemon.client(),
-                daemon,
+                host_images: md::host_image::HostImages::new(server.computer_peer.clone()),
+                server,
+                device: shared_device,
                 daemon_hostname,
-                session_hydrations: HashSet::new(),
                 pending_session_activation: None,
-                state,
-                store,
-                home_directory,
+                pending_notification: None,
                 composer,
                 user_input_answer,
-                composer_drafts,
-                composer_draft_store,
-                composer_draft_save_generation: 0,
                 command_palette: command_palette::CommandPaletteUi::new(command_palette_search),
                 task_switcher,
                 model_search,
@@ -2867,9 +2525,6 @@ impl Launcher {
                 daemon_origins_input,
                 daemon_web_password_input,
                 daemon_reconfigure_pending: false,
-                quit_check_pending: false,
-                update_check_pending: false,
-                child_drain: None,
                 service: service::ServiceState::default(),
                 daemon_token_revealed: false,
                 page_focus,
@@ -2889,50 +2544,13 @@ impl Launcher {
                 updater_button_animation_from_width: UPDATER_BUTTON_COLLAPSED_WIDTH,
                 updater_button_animation_from_reveal: 0.0,
                 updater_button_animation_generation: 0,
-                probes,
-                provider_probe_tx,
-                provider_probe_events,
-                provider_actions: HashMap::new(),
-                provider_update_progress: HashMap::new(),
-                provider_model_discoveries: HashSet::new(),
-                provider_model_discoveries_pending: HashMap::new(),
-                provider_catalog_generation: 0,
-                provider_versions: HashMap::new(),
-                provider_version_tx,
-                provider_version_events,
-                provider_version_probes_pending: HashSet::new(),
-                provider_detection_tx,
-                provider_detection_events,
-                provider_detection_generation: 0,
-                provider_detection_remaining: 0,
-                provider_detection_checked_at: None,
                 provider_page: provider_page::ProviderPageState::new(
                     provider_filter_input,
                     window,
                     cx,
                 ),
                 provider_path_input,
-                provider_reported_commands: HashMap::new(),
-                available_commands_received: HashSet::new(),
-                provider_reported_commands_generation: 0,
-                computer_permissions: ComputerPermissions::default(),
-                computer_permission_tx,
-                computer_permission_events,
-                computer_permission_request_pending: false,
                 quota_page: quota::QuotaPage::new(cx),
-                plan_usage: HashMap::new(),
-                plan_usage_error: HashMap::new(),
-                plan_usage_tx,
-                plan_usage_events,
-                plan_usage_pending: HashMap::new(),
-                plan_usage_unconfigured: HashSet::new(),
-                plan_usage_checked_at: HashMap::new(),
-                plan_usage_received_at: HashMap::new(),
-                plan_usage_stale: HashSet::new(),
-                usage_history: None,
-                usage_history_pending_for: None,
-                usage_history_generation: 0,
-                usage_history_scanned_at: None,
                 usage_view: UsageViewMode::Daily,
                 usage_window: crate::usage_history::UsageWindow::TrailingDays(30),
                 usage_metric: UsageMetric::Cost,
@@ -2968,18 +2586,11 @@ impl Launcher {
                 project_picker_matcher: RefCell::new(nucleo_matcher::Matcher::new(
                     nucleo_matcher::Config::DEFAULT,
                 )),
-                branch_snapshots: QueryCache::new(MAX_CACHED_WORKSPACES),
-                branch_requests: DiscoveryRequests::new(),
-                visible_branch_snapshot: None,
                 branch_picker_target: None,
                 commit_dialog: None,
                 goal_dialog: None,
                 goal_dialog_request: None,
                 pending_window_command: None,
-                pending_goal_operations: HashMap::new(),
-                promptless_runtime_starts: HashSet::new(),
-                goal_observed_at: HashMap::new(),
-                commit_operation: None,
                 // Providers × workspaces; both scans are small, the cache
                 // only exists to keep them off the frame path.
                 slash_commands: QueryCache::new(2 * MAX_CACHED_WORKSPACES),
@@ -2996,31 +2607,11 @@ impl Launcher {
                 mention_file_index_loading: false,
                 composer_sources_stale: false,
                 composer_autocomplete: autocomplete::AutocompleteUi::new(),
-                path_uploads: HashMap::new(),
                 path_downloads: HashMap::new(),
                 image_preview: None,
                 image_preview_generation: 0,
                 remote_images: RefCell::new(HashMap::new()),
-                event_wake_tx,
-                task_state_sync_tx,
-                task_state_sync_events,
-                daemon_settings_sync_tx,
-                daemon_settings_sync_events,
-                daemon_provider_config_tx,
-                daemon_provider_config_events,
-                daemon_quota_tx,
-                daemon_quota_events,
-                runtimes: HashMap::new(),
-                runtime_attach_pending: HashSet::new(),
-                runtime_attach_misses: HashMap::new(),
-                background_work: HashMap::new(),
-                last_background_work_tick: Instant::now(),
-                submission_preparations: HashMap::new(),
                 escape_stop_confirmation: EscapeStopConfirmation::default(),
-                response_fork_preparations: HashMap::new(),
-                pending_queue_drains: Vec::new(),
-                stream_state_dirty: false,
-                last_stream_save: Instant::now(),
                 activities_expanded: HashMap::new(),
                 expanded_activity_items: HashMap::new(),
                 expanded_turns: HashSet::new(),
@@ -3048,6 +2639,7 @@ impl Launcher {
                 fps_counter_visible: false,
                 panel_resize_drag: None,
                 computer_use_preview_position: None,
+                editor_activity: Default::default(),
                 right_panel_session_states: HashMap::new(),
                 right_panel_surfaces: Vec::new(),
                 right_panel_active_surface: None,
@@ -3086,6 +2678,7 @@ impl Launcher {
                 right_panel_diff_expanded_paths: HashSet::new(),
                 right_panel_diff_tree_rows: RefCell::new(Vec::new()),
                 right_panel_diff_tree_cursor: None,
+                right_panel_tree_workspace: None,
                 right_panel_working_tree: Arc::default(),
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 working_tree_requests: DiscoveryRequests::new(),
@@ -3123,8 +2716,6 @@ impl Launcher {
                 sidebar_scrollbar: ScrollbarState::new(),
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: Default::default(),
-                sidebar_branch_labels: RefCell::new(HashMap::new()),
-                sidebar_branch_scan: sidebar::SidebarBranchScan::default(),
                 transcript_row_kinds: RefCell::new(Vec::new()),
                 transcript_rows_dirty: true,
                 transcript_row_kinds_fingerprint: Cell::new(None),
@@ -3134,7 +2725,6 @@ impl Launcher {
                 transcript_index: RefCell::new(transcript::TranscriptIndex::default()),
                 queued_previews: RefCell::new(Vec::new()),
                 hovered_response_row: None,
-                last_idle_session_sweep: Instant::now(),
                 transcript_anchor: Cell::new(None),
                 transcript_anchor_end_space: Rc::new(Cell::new(Pixels::ZERO)),
                 transcript_anchor_following,
@@ -3176,6 +2766,9 @@ impl Launcher {
                 fps_value: 0,
             }
         });
+        let key = entity.read(cx).server.key();
+        cx.global_mut::<Desktop>()
+            .bind(key, label, window.window_handle(), entity.clone());
         navigation_rail.update(cx, |rail, _| rail.set_launcher(entity.downgrade()));
         for pane in [
             &sidebar_pane,
@@ -3193,8 +2786,6 @@ impl Launcher {
         // that there is an entity to notify and deliberately not before the
         // first frame.
         entity.update(cx, |this, cx| {
-            this.restart_task_state_sync();
-            let errors = this.daemon.command_errors();
             cx.spawn(async move |launcher, cx| {
                 while let Ok((_session, message)) = errors.recv().await {
                     if launcher

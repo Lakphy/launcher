@@ -1,5 +1,51 @@
 # Launcher 多服务器迁移评估
 
+## 桌面实施进度 · 0.7.3 工作树
+
+第 7 节的前四步已接入 Rust 桌面端。应用仍按原方式启动一台内置 daemon，或通过 `LAUNCHER_DAEMON_ADDRESS` 和 `LAUNCHER_DAEMON_TOKEN` 连接一台外部服务。每个工作台从创建到关闭绑定同一个上下文。当前没有新增服务器选择器或跨主机侧栏。
+
+| 边界 | 当前实现 |
+| --- | --- |
+| 配置与凭据 | [ServerKey 和 RemoteProfile](../crates/launcher-client/src/profiles.rs) 区分内置、环境变量和 CLI 命名配置。`server-profiles.json` 独立于偏好，保存本地键、规范地址、显示名和身份记录。修改显示名不会改动 CLI 凭据引用。命名配置换地址会获得新键。 |
+| 重连 | [握手](../crates/launcher-client/src/client.rs)在 v9 增加可选的 `storeId` 与 `expectedStoreId`。复用数据库迁移 0004 已有的 UUID。[监督器](../crates/launcher-client/src/process.rs)核对目标后才发布新连接。命名配置持久保存已验证的绑定，环境变量方式在本次运行中绑定数据库，保留显式重启后选择新库的能力。受管服务仍需核对管理实例。 |
+| 设备偏好 | [Desktop](../src/app/registry.rs) 持有共享偏好和一份 [DeviceStore](../crates/launcher-client/src/persistence/device.rs)，写入、重试和退出保存独立于主机。沿用 `app.json` 和 `state.json` 的迁移与退出恢复。窗口布局仍为现有单窗口格式。 |
+| 主机数据 | [ServerContext](../src/app/server.rs) 独占[同步订阅](../src/app/server/sync.rs)、[目录与恢复](../src/app/server/catalog.rs)、[运行时路由](../src/app/server/runtime.rs)和[写入及回执](../src/app/server/writes.rs)。窗口处理选择、焦点和缓存刷新。衍生任务保留原连接或请求 ID。 |
+| 连接与通知 | [应用注册表](../src/app/registry.rs) 在启动监督器前按 `ServerKey` 去重。系统通知携带服务器键和会话 UUID。旧标签仅在单一目标时兼容。点击后由所属工作台核对当前连接、任务存活状态和最新导航请求。已读回执以该窗口获得焦点为条件。 |
+| Git 和终端 | [Git](../src/app/git_scope.rs) 的分支、仓库列表、侧栏标签和操作锁跟随连接。[终端](../src/terminal/session.rs) 由服务器键、终端 ID 和运行时 ID 标识。[目录查询](../src/app/terminal_page/directory.rs) 拒绝其他服务器或旧连接的结果。 |
+| 文件和预览 | [右栏](../src/app/right_panel.rs) 区分各主机的会话、工作区和编辑器实体。[草稿](../src/app/editor_draft.rs) 重绑需验证同一主机和数据源。普通读写、上传、预览和操作回执核对原连接。 |
+| 退出与升级 | [退出协调](../src/app/quit.rs) 汇总前后台工作台的未确认写入和编辑，确认期间出现新编辑会重新检查。应用级退出并行等待设备偏好与每台主机的任务、草稿、设置写入。只对桌面启动的子进程执行 drain。单台受管服务的维护检查仍限定在自身。 |
+
+### 生命周期
+
+- 聚焦只改变应用命令和重新打开窗口的目标。macOS 隐藏窗口保留订阅与工作台。关闭辅助预览不会移除工作台。
+- 断开释放对应工作台和订阅，保留身份记录。显式调用 [RemoteProfile::forget](../crates/launcher-client/src/profiles.rs) 可以在断开后移除本机的路由记录，保留 CLI 凭据和远端数据。重新创建配置会获得新键，旧通知不能命中新工作台。
+- 两台 daemon 指向同一个物理仓库时仍能互相看到磁盘改动。客户端的锁限定在各自的服务器，不能协调跨进程 Git 写入。编辑器使用磁盘版本拒绝过期保存。
+
+旧 standalone 若没有 `storeId`，自动恢复需要相同且有效的 worker epoch。确认换库后，旧上下文保留未确认的写入，拒绝自动重投。直接复制整个数据库会复制该 UUID，仅凭它无法识别这种副本。
+
+### 重跑双 daemon 验证
+
+在仓库根目录执行以下命令。[CI](../.github/workflows/test.yml) 单独运行这组用例。常规 Rust 单测会跳过需要独立 daemon 可执行文件的测试。
+
+```sh
+cargo build --locked -p launcher-daemon --bin launcher-daemon
+cargo test --locked -p launcher --lib app::server::tests::two_daemons_ -- --ignored
+```
+
+[测试夹具](../src/app/server/tests.rs) 在无窗口的桌面测试进程内使用独立临时目录，启动两台真实 daemon。测试不连接外部模型服务。
+
+| 用例 | 覆盖范围 |
+| --- | --- |
+| `two_daemons_isolate_writes_replay_and_replacement` | 同路径、项目和会话 UUID、Provider 和口令。核对写入、草稿、设置、错误、回放、单侧重启和换库拒绝。审批路由使用同 runtime ID 和请求 ID 的模拟 Provider。 |
+| `two_daemons_isolate_registry_resources_notifications_and_exit` | 重复打开、焦点切换、通知解析、真实上传、[Git 查询与锁](../src/app/server/tests/git.rs)、[同 ID 终端](../src/app/server/tests/terminals.rs)、[同文件草稿和过期保存](../src/app/server/tests/editor.rs)、A 重连与 B 保持在线、并行退出保存和单侧断开。Windows 检查终端能力与缓存，实际 PTY 交互在 Unix 运行。 |
+| `two_daemons_drain_only_the_desktop_child` | Unix 下由桌面监督器托管本机子进程，焦点在外部服务。验证首笔写入确认、子进程退出和外部服务继续接受新连接。 |
+
+这些用例覆盖桌面连接和路由逻辑。系统通知中心、窗口交互和正式安装程序需要另行做平台验收。
+
+## 原始评估基线
+
+下文保留拆分前的实验、风险分析和当时的代码行号。第 2 节的换库写入是旧版本的复现结果。
+
 2026-12-27 · Launcher 0.7.2 · `4a2c93e` 加本次审计时工作树中的改动，含新版主机文件选择器。以下行号对应这份工作树。下文的 server 指一个独立的 Launcher daemon 服务，同一台物理机可以运行多个服务。
 
 **建议现在开始拆客户端，完成主机隔离后再开放并连。** 单个进程内的 Rust 和 TypeScript 客户端都已能同时操作两个 daemon。桌面、Web、移动端仍把连接、业务状态和当前视图绑定在一起。最危险的两处是用单台主机的快照更新混合列表，以及把旧主机尚未确认的写入交给新连接。

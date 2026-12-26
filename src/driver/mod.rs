@@ -17,6 +17,7 @@ pub use launcher_client::driver::{
 
 pub(crate) fn start_remote(
     daemon: launcher_client::DaemonSupervisor,
+    client: launcher_client::DaemonClient,
     session_id: uuid::Uuid,
     project_id: uuid::Uuid,
     expected_runtime_id: Option<uuid::Uuid>,
@@ -24,7 +25,6 @@ pub(crate) fn start_remote(
     options: DriverStartOptions,
     events: DriverEventSender,
 ) -> anyhow::Result<(uuid::Uuid, DriverHandle)> {
-    let client = daemon.client();
     let runtime_id = uuid::Uuid::new_v4();
     let managed = client
         .daemon_info()

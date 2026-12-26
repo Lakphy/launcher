@@ -2,6 +2,8 @@ use super::*;
 use crate::ui::menu::TogglePickerFavorite;
 
 mod paths;
+#[cfg(test)]
+pub(super) use paths::upload_file;
 
 const MODEL_PICKER_ROW_HEIGHT: f32 = 36.0;
 
@@ -988,7 +990,7 @@ impl Launcher {
         let searching = !normalized_query.is_empty();
         let selected_tab = self.model_picker_tab;
         let selected_model = selected_model.map(str::to_owned);
-        let discovering = matches!(selected_tab, ModelPickerTab::Provider(kind) if self.provider_model_discoveries_pending.contains_key(&kind));
+        let discovering = matches!(selected_tab, ModelPickerTab::Provider(kind) if self.server.provider_model_discoveries_pending.contains_key(&kind));
         let weak = cx.entity().downgrade();
         let search = self.model_search.clone();
         let search_focus = search.read(cx).focus_handle(cx);
@@ -1076,9 +1078,9 @@ impl Launcher {
         // `enter` selects.
         let available_models = Rc::new(if handle.is_open() {
             visible_picker_models(
-                &self.probes,
-                &self.state.favorite_models,
-                &self.state.disabled_providers,
+                &self.server.probes,
+                &self.device.read().favorite_models,
+                &self.server.state.disabled_providers,
                 locked_provider,
                 selected_tab,
                 &normalized_query,
@@ -1091,8 +1093,8 @@ impl Launcher {
                 .into_iter()
                 .filter(|kind| {
                     picker_rail_shows_provider(
-                        &self.probes,
-                        &self.state.disabled_providers,
+                        &self.server.probes,
+                        &self.server.state.disabled_providers,
                         locked_provider,
                         *kind,
                     )
@@ -1102,7 +1104,7 @@ impl Launcher {
             Vec::new()
         };
         let favorites = Rc::new(if handle.is_open() {
-            self.state.favorite_models.clone()
+            self.device.read().favorite_models.clone()
         } else {
             Vec::new()
         });
@@ -1611,9 +1613,16 @@ impl Launcher {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let version = match self.provider_versions.get(&kind).and_then(Option::as_deref) {
+        let version = match self
+            .server
+            .provider_versions
+            .get(&kind)
+            .and_then(Option::as_deref)
+        {
             Some(version) => format!("v{version}"),
-            None if self.provider_version_probes_pending.contains(&kind) => tr!("common.checking"),
+            None if self.server.provider_version_probes_pending.contains(&kind) => {
+                tr!("common.checking")
+            }
             None => tr!("models.version_unknown"),
         };
         div()
@@ -1656,8 +1665,9 @@ impl Launcher {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui_component::button::Button {
-        let pending = self.provider_actions.get(&kind) == Some(&action);
+        let pending = self.server.provider_actions.get(&kind) == Some(&action);
         let update = self
+            .server
             .provider_update_progress
             .get(&kind)
             .copied()
@@ -1701,7 +1711,12 @@ impl Launcher {
             ProviderAction::RefreshModels => (
                 "model-picker-refresh-models",
                 "icons/rotate-cw.svg",
-                if pending || self.provider_model_discoveries_pending.contains_key(&kind) {
+                if pending
+                    || self
+                        .server
+                        .provider_model_discoveries_pending
+                        .contains_key(&kind)
+                {
                     tr!("models.refreshing")
                 } else {
                     tr!("models.refresh")
@@ -1767,8 +1782,8 @@ impl Launcher {
             .filter(|session| !session.messages.is_empty())
             .map(|session| session.provider);
         let tabs = visible_picker_tabs(
-            &self.probes,
-            &self.state.disabled_providers,
+            &self.server.probes,
+            &self.server.state.disabled_providers,
             locked_provider,
         );
         let current = tabs.iter().position(|tab| *tab == self.model_picker_tab);
@@ -1791,9 +1806,9 @@ impl Launcher {
             .filter(|session| !session.messages.is_empty())
             .map(|session| session.provider);
         let models = visible_picker_models(
-            &self.probes,
-            &self.state.favorite_models,
-            &self.state.disabled_providers,
+            &self.server.probes,
+            &self.device.read().favorite_models,
+            &self.server.state.disabled_providers,
             locked_provider,
             self.model_picker_tab,
             "",
@@ -2053,7 +2068,8 @@ impl Launcher {
         let selected_mode = self
             .selected_session()
             .map(|session| {
-                self.runtimes
+                self.server
+                    .runtimes
                     .get(&session.id)
                     .and_then(|r| r.effective_access)
                     .filter(|(requested, _)| *requested == session.runtime_mode)
@@ -2266,7 +2282,7 @@ impl Launcher {
         // matching how the provider accounts it.
         let live_elapsed_seconds = (goal.status == crate::model::ThreadGoalStatus::Active
             && session.is_busy())
-        .then(|| self.goal_observed_at.get(&session_id))
+        .then(|| self.server.goal_observed_at.get(&session_id))
         .flatten()
         .map_or(0, |observed| observed.elapsed().as_secs() as i64);
         let label = super::goal_dialog::goal_chip_label(goal, live_elapsed_seconds);
@@ -2338,7 +2354,11 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Option<ComposerSubmission> {
         let session = self.selected_session()?;
-        if self.response_fork_preparations.contains_key(&session.id) {
+        if self
+            .server
+            .response_fork_preparations
+            .contains_key(&session.id)
+        {
             return None;
         }
         let draft = self.composer.read(cx).path_draft(cx);
@@ -2399,24 +2419,28 @@ impl Launcher {
             return;
         }
         match command {
-            PendingWindowCommand::OpenCommitDialog(expected_session) => {
-                if self.state.selected_session != expected_session {
+            PendingWindowCommand::OpenCommitDialog(server, expected_session) => {
+                if self.server.key() != server
+                    || self.server.state.selected_session != expected_session
+                {
                     return;
                 }
-                if self.commit_operation.is_some() {
+                if self.server.git.commit_operation.is_some() {
                     self.show_warning_toast(tr!("commands.commit_in_progress"));
                     cx.notify();
                     return;
                 }
                 self.open_commit_dialog(window, cx);
             }
-            PendingWindowCommand::OpenBranchPicker(expected_session) => {
-                if self.state.selected_session != expected_session {
+            PendingWindowCommand::OpenBranchPicker(server, expected_session) => {
+                if self.server.key() != server
+                    || self.server.state.selected_session != expected_session
+                {
                     return;
                 }
                 let workspace_path = self.selected_session().and_then(|session| {
                     (!session.is_busy()
-                        && !self.promptless_runtime_starts.contains(&session.id)
+                        && !self.server.promptless_runtime_starts.contains(&session.id)
                         && self
                             .selected_project()
                             .is_some_and(|project| !project.is_projectless()))
@@ -2460,7 +2484,7 @@ impl Launcher {
     }
 
     fn emit_slash_command_event(&self, operation: &'static str, failed: bool) {
-        let session_id = self.state.selected_session.unwrap_or_else(Uuid::nil);
+        let session_id = self.server.state.selected_session.unwrap_or_else(Uuid::nil);
         let mut event = launcher_diagnostics::Event::scoped(
             if failed {
                 "slash_command.failed"
@@ -2485,6 +2509,7 @@ impl Launcher {
             return false;
         }
         let changed = self
+            .server
             .state
             .sessions
             .iter()
@@ -2494,11 +2519,12 @@ impl Launcher {
             return false;
         }
         if self
+            .server
             .state
             .session_mut(session_id)
             .is_some_and(|session| session.set_title(title))
         {
-            if let Some(runtime) = self.runtimes.get(&session_id) {
+            if let Some(runtime) = self.server.runtimes.get(&session_id) {
                 runtime.driver.rename(title.to_owned());
             }
             self.save();
@@ -2803,7 +2829,7 @@ impl Launcher {
                     cx.notify();
                     return true;
                 }
-                let Some(session_id) = self.state.selected_session else {
+                let Some(session_id) = self.server.state.selected_session else {
                     self.emit_slash_command_event("rename", true);
                     self.show_warning_toast(tr!("commands.no_active_session"));
                     cx.notify();
@@ -2833,14 +2859,16 @@ impl Launcher {
             LauncherSlashCommand::Commit => {
                 self.emit_slash_command_event("commit", false);
                 self.pending_window_command = Some(PendingWindowCommand::OpenCommitDialog(
-                    self.state.selected_session,
+                    self.server.key(),
+                    self.server.state.selected_session,
                 ));
                 cx.notify();
             }
             LauncherSlashCommand::Branch => {
                 self.emit_slash_command_event("branch", false);
                 self.pending_window_command = Some(PendingWindowCommand::OpenBranchPicker(
-                    self.state.selected_session,
+                    self.server.key(),
+                    self.server.state.selected_session,
                 ));
                 cx.notify();
             }
@@ -2880,7 +2908,7 @@ impl Launcher {
     pub(super) fn active_composer_provider(&self) -> ProviderKind {
         self.selected_session()
             .map(|session| session.provider)
-            .unwrap_or(self.state.last_provider)
+            .unwrap_or(self.server.state.last_provider)
     }
 
     pub(super) fn restore_composer_submission(
@@ -2903,7 +2931,7 @@ impl Launcher {
     /// message. A row pulls its text back into the composer on click and
     /// carries steer/remove/more controls on the right.
     pub(super) fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let session_id = self.state.selected_session?;
+        let session_id = self.server.state.selected_session?;
         let session = self.selected_session()?;
         let queue = &session.queued_messages;
         let mut previews = self.queued_previews.borrow_mut();
@@ -3043,8 +3071,13 @@ impl Launcher {
         let theme = Theme::current(cx);
         let session = self.selected_session();
         let preparing = session.is_some_and(|session| {
-            self.submission_preparations.contains_key(&session.id)
-                || self.response_fork_preparations.contains_key(&session.id)
+            self.server
+                .submission_preparations
+                .contains_key(&session.id)
+                || self
+                    .server
+                    .response_fork_preparations
+                    .contains_key(&session.id)
         });
         let submit_action =
             composer_submit_action(session.map(|session| session.status), preparing);
@@ -3296,7 +3329,7 @@ impl Launcher {
         self.selected_project()
             .filter(|project| !project.is_projectless())?;
         let branch_enabled = !session.is_busy()
-            && !self.promptless_runtime_starts.contains(&session.id)
+            && !self.server.promptless_runtime_starts.contains(&session.id)
             && !self.repository_busy(&workspace_path);
         let planned_worktree = matches!(workspace, SessionWorkspace::NewWorktree { .. });
         let snapshot = self.branch_snapshot_for_workspace(&workspace_path, cx)?;
@@ -3727,6 +3760,7 @@ impl Launcher {
     ) -> Option<AnyElement> {
         let session = self.selected_session()?;
         let session_id = session.id;
+        let server = self.server.key();
         // While a saved plan is being checked, keep it visible so the user
         // can still return to Local. Never offer a new plan on a cache miss.
         let workspace = &session.workspace;
@@ -3776,13 +3810,18 @@ impl Launcher {
                         MenuItem::Header(tr!("workspace.work_in").into()),
                         MenuItem::new(tr!("workspace.local"), move |_, cx| {
                             let _ = local.update(cx, |this, cx| {
-                                this.select_workspace(session_id, SessionWorkspace::Local, cx);
+                                if this.server.key() == server {
+                                    this.select_workspace(session_id, SessionWorkspace::Local, cx);
+                                }
                             });
                         })
                         .icon("icons/laptop.svg")
                         .selected(local_selected),
                         MenuItem::new(tr!("workspace.new_worktree"), move |_, cx| {
                             let _ = worktree.update(cx, |this, cx| {
+                                if this.server.key() != server {
+                                    return;
+                                }
                                 this.select_workspace(
                                     session_id,
                                     SessionWorkspace::NewWorktree { base_branch: None },
@@ -3835,7 +3874,7 @@ impl Launcher {
         let can_configure_workspace = self.selected_session().is_some_and(|session| {
             !session.has_started()
                 && !session.is_busy()
-                && !self.promptless_runtime_starts.contains(&session.id)
+                && !self.server.promptless_runtime_starts.contains(&session.id)
         });
 
         let project_handle = self.project_picker_handle(ProjectPickerSite::Composer, cx);

@@ -526,6 +526,48 @@ fn with_daemon(tmp: &Scratch, test: impl FnOnce(&str, String)) {
 }
 
 #[test]
+fn store_identity_survives_worker_restart_and_rejects_another_database_before_resume() {
+    use serde_json::json;
+
+    let original = Scratch::new();
+    let mut identity = None;
+    with_daemon(&original, |address, token| {
+        let info = DaemonClient::probe(address, &token, Duration::from_secs(5)).unwrap();
+        assert_eq!(info.instance_id, None);
+        identity = Some((info.store_id.unwrap(), info.epoch.unwrap()));
+    });
+    let (store_id, epoch) = identity.unwrap();
+    with_daemon(&original, |address, token| {
+        let client =
+            DaemonClient::connect_with_pins(address, token, vec![], None, Some(store_id)).unwrap();
+        assert_eq!(client.daemon_info().store_id, Some(store_id));
+        assert_ne!(client.daemon_info().epoch, Some(epoch));
+    });
+    with_daemon(&Scratch::new(), |address, token| {
+        let info = DaemonClient::probe(address, &token, Duration::from_secs(5)).unwrap();
+        assert_ne!(info.store_id.unwrap(), store_id);
+        // Use a raw socket so a client-side check cannot mask an accepting server.
+        let tcp = std::net::TcpStream::connect(address).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut ws, _) = tungstenite::client(format!("ws://{address}/v1"), tcp).unwrap();
+        ws.send(tungstenite::Message::text(
+            json!({
+                "type":"hello", "protocolVersion":9, "clientId":Uuid::new_v4(),
+                "token":token, "expectedStoreId":store_id, "resumePages":1
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            json!({"type":"rejected", "message":"instance mismatch"})
+        );
+    });
+}
+
+#[test]
 fn rejected_draft_followed_by_revert_cannot_erase_another_clients_accepted_draft() {
     use launcher_client::{DaemonSupervisor, persistence::ComposerDraftStore as Writer};
     let tmp = Scratch::new();

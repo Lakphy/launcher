@@ -32,22 +32,22 @@ impl Launcher {
     }
 
     pub(super) fn clear_plan_usage(&mut self, provider: ProviderKind) {
-        self.plan_usage_pending.remove(&provider);
-        self.plan_usage.remove(&provider);
-        self.plan_usage_error.remove(&provider);
-        self.plan_usage_unconfigured.remove(&provider);
-        self.plan_usage_checked_at.remove(&provider);
-        self.plan_usage_received_at.remove(&provider);
-        self.plan_usage_stale.remove(&provider);
+        self.server.plan_usage_pending.remove(&provider);
+        self.server.plan_usage.remove(&provider);
+        self.server.plan_usage_error.remove(&provider);
+        self.server.plan_usage_unconfigured.remove(&provider);
+        self.server.plan_usage_checked_at.remove(&provider);
+        self.server.plan_usage_received_at.remove(&provider);
+        self.server.plan_usage_stale.remove(&provider);
     }
 
     pub(super) fn instance_status(&self, provider: ProviderKind) -> Option<String> {
         let probe = self.provider_probe(provider)?;
         let id = probe.instance_id.as_deref()?.get(..8)?;
-        let login = if self.plan_usage_checked_at.contains_key(&provider)
-            && self.plan_usage.contains_key(&provider)
-            && !self.plan_usage_error.contains_key(&provider)
-            && !self.plan_usage_stale.contains(&provider)
+        let login = if self.server.plan_usage_checked_at.contains_key(&provider)
+            && self.server.plan_usage.contains_key(&provider)
+            && !self.server.plan_usage_error.contains_key(&provider)
+            && !self.server.plan_usage_stale.contains(&provider)
         {
             tr!("provider_page.login_verified")
         } else {
@@ -75,16 +75,28 @@ impl Launcher {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.provider_enabled(provider) || self.plan_usage_pending.contains_key(&provider) {
+        if !self.provider_enabled(provider)
+            || self.server.plan_usage_pending.contains_key(&provider)
+        {
             return;
         }
         let request_id = Uuid::new_v4();
-        self.plan_usage_pending.insert(provider, request_id);
-        let tx = self.plan_usage_tx.clone();
-        let event_wake = self.event_wake_tx.clone();
-        let cli_version = self.provider_versions.get(&provider).cloned().flatten();
-        let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
-        let daemon = self.daemon.client();
+        self.server.plan_usage_pending.insert(provider, request_id);
+        let tx = self.server.plan_usage_tx.clone();
+        let event_wake = self.server.event_wake_tx.clone();
+        let cli_version = self
+            .server
+            .provider_versions
+            .get(&provider)
+            .cloned()
+            .flatten();
+        let binary_override = self
+            .server
+            .state
+            .provider_binary_overrides
+            .get(&provider)
+            .cloned();
+        let daemon = self.server.daemon.client();
         cx.background_executor()
             .spawn(async move {
                 let result = match daemon.request(
@@ -129,17 +141,20 @@ impl Launcher {
         let Some(provider) = target else {
             return;
         };
-        if !self.provider_enabled(provider) || self.plan_usage_pending.contains_key(&provider) {
+        if !self.provider_enabled(provider)
+            || self.server.plan_usage_pending.contains_key(&provider)
+        {
             return;
         }
-        let interval = if self.plan_usage_error.contains_key(&provider) {
+        let interval = if self.server.plan_usage_error.contains_key(&provider) {
             PLAN_USAGE_RETRY
-        } else if self.plan_usage_stale.contains(&provider) {
+        } else if self.server.plan_usage_stale.contains(&provider) {
             PLAN_USAGE_REFRESH_STALE
         } else {
             poll_interval(provider)
         };
         if self
+            .server
             .plan_usage_checked_at
             .get(&provider)
             .is_some_and(|checked| checked.elapsed().is_ok_and(|elapsed| elapsed < interval))
@@ -152,46 +167,48 @@ impl Launcher {
     pub(super) fn drain_plan_usage_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         let mut reload_chart = false;
-        while let Ok((provider, request_id, result)) = self.plan_usage_events.try_recv() {
-            if self.plan_usage_pending.get(&provider) != Some(&request_id) {
+        while let Ok((provider, request_id, result)) = self.server.plan_usage_events.try_recv() {
+            if self.server.plan_usage_pending.get(&provider) != Some(&request_id) {
                 continue;
             }
-            self.plan_usage_pending.remove(&provider);
-            self.plan_usage_stale.remove(&provider);
-            self.plan_usage_checked_at
+            self.server.plan_usage_pending.remove(&provider);
+            self.server.plan_usage_stale.remove(&provider);
+            self.server
+                .plan_usage_checked_at
                 .insert(provider, std::time::SystemTime::now());
             if self.is_viewing_quota() {
                 changed = true;
                 reload_chart |= self.quota_page.provider == Some(provider)
-                    || self.plan_usage_pending.is_empty()
+                    || self.server.plan_usage_pending.is_empty()
                     || (self.quota_page.has_observations.get(&provider) != Some(&true)
                         && matches!(&result, Ok(Some(plan)) if plan.has_quota()));
             }
             match result {
                 Ok(Some(usage)) => {
-                    changed |= self.plan_usage.get(&provider) != Some(&usage)
-                        || self.plan_usage_error.contains_key(&provider)
-                        || self.plan_usage_unconfigured.contains(&provider);
-                    self.plan_usage.insert(provider, usage);
-                    self.plan_usage_received_at
+                    changed |= self.server.plan_usage.get(&provider) != Some(&usage)
+                        || self.server.plan_usage_error.contains_key(&provider)
+                        || self.server.plan_usage_unconfigured.contains(&provider);
+                    self.server.plan_usage.insert(provider, usage);
+                    self.server
+                        .plan_usage_received_at
                         .insert(provider, unix_time() as i64);
-                    self.plan_usage_error.remove(&provider);
-                    self.plan_usage_unconfigured.remove(&provider);
+                    self.server.plan_usage_error.remove(&provider);
+                    self.server.plan_usage_unconfigured.remove(&provider);
                 }
                 Ok(None) => {
-                    self.plan_usage_received_at.remove(&provider);
-                    let had_usage = self.plan_usage.remove(&provider).is_some();
-                    let had_error = self.plan_usage_error.remove(&provider).is_some();
-                    let newly_unconfigured = self.plan_usage_unconfigured.insert(provider);
+                    self.server.plan_usage_received_at.remove(&provider);
+                    let had_usage = self.server.plan_usage.remove(&provider).is_some();
+                    let had_error = self.server.plan_usage_error.remove(&provider).is_some();
+                    let newly_unconfigured = self.server.plan_usage_unconfigured.insert(provider);
                     changed |= had_usage || had_error || newly_unconfigured;
                 }
                 Err(error) => {
-                    let was_unconfigured = self.plan_usage_unconfigured.remove(&provider);
-                    changed |=
-                        self.plan_usage_error.get(&provider) != Some(&error) || was_unconfigured;
+                    let was_unconfigured = self.server.plan_usage_unconfigured.remove(&provider);
+                    changed |= self.server.plan_usage_error.get(&provider) != Some(&error)
+                        || was_unconfigured;
                     // Keep any previous snapshot; stale meters with reset
                     // times still self-correct visually.
-                    self.plan_usage_error.insert(provider, error);
+                    self.server.plan_usage_error.insert(provider, error);
                 }
             }
         }
@@ -248,7 +265,7 @@ impl Launcher {
         let provider = session.provider;
         let context = session.context_usage;
         let theme = Theme::current(cx);
-        let error = self.plan_usage_error.get(&provider);
+        let error = self.server.plan_usage_error.get(&provider);
         let weak = cx.weak_entity();
         let handle = self.menu_handle_with(USAGE_METER_MENU_ID, cx, move |open, window, cx| {
             if open {
@@ -259,7 +276,7 @@ impl Launcher {
                     if let Some(provider) = this.selected_session().map(|session| session.provider)
                         && this.provider_enabled(provider)
                     {
-                        this.plan_usage_stale.insert(provider);
+                        this.server.plan_usage_stale.insert(provider);
                     }
                     this.maybe_refresh_plan_usage(cx);
                     card_handle = this.menus.borrow().get(USAGE_METER_MENU_ID).cloned();
@@ -330,8 +347,8 @@ impl Launcher {
                     return div().into_any_element();
                 };
                 let launcher = owner.read(cx);
-                let plan = launcher.plan_usage.get(&provider);
-                let error = launcher.plan_usage_error.get(&provider);
+                let plan = launcher.server.plan_usage.get(&provider);
+                let error = launcher.server.plan_usage_error.get(&provider);
                 let panel_error = error.map(|error| {
                     if plan.is_some() {
                         launcher.quota_failure_status(provider)
@@ -342,7 +359,7 @@ impl Launcher {
                 let plan_loading = launcher.provider_enabled(provider)
                     && plan.is_none()
                     && error.is_none()
-                    && !launcher.plan_usage_unconfigured.contains(&provider);
+                    && !launcher.server.plan_usage_unconfigured.contains(&provider);
                 usage_panel(
                     handle,
                     provider,

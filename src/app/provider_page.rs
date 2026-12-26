@@ -402,10 +402,13 @@ impl Launcher {
         project_id: Option<Uuid>,
         commands: &[crate::model::ReportedCommand],
     ) {
-        self.provider_reported_commands
+        self.server
+            .provider_reported_commands
             .insert((provider, project_id), commands.to_vec());
-        self.provider_reported_commands_generation =
-            self.provider_reported_commands_generation.wrapping_add(1);
+        self.server.provider_reported_commands_generation = self
+            .server
+            .provider_reported_commands_generation
+            .wrapping_add(1);
     }
 
     /// Best known live-reported commands for `provider` scoped to the active
@@ -417,7 +420,10 @@ impl Launcher {
     ) -> Vec<crate::model::ReportedCommand> {
         if let Some(session) = self.selected_session().filter(|s| s.provider == provider) {
             if !session.available_commands.is_empty()
-                || self.available_commands_received.contains(&session.id)
+                || self
+                    .server
+                    .available_commands_received
+                    .contains(&session.id)
             {
                 return session.available_commands.clone();
             }
@@ -425,24 +431,29 @@ impl Launcher {
         let active_project_id = self
             .selected_session()
             .map(|s| s.project_id)
-            .or(self.state.selected_project);
+            .or(self.server.state.selected_project);
         if let Some(project_id) = active_project_id {
             if let Some(cached) = self
+                .server
                 .provider_reported_commands
                 .get(&(provider, Some(project_id)))
             {
                 return cached.clone();
             }
-            if let Some(session) = self.state.sessions.iter().rev().find(|s| {
+            if let Some(session) = self.server.state.sessions.iter().rev().find(|s| {
                 s.provider == provider
                     && s.project_id == project_id
                     && (!s.available_commands.is_empty()
-                        || self.available_commands_received.contains(&s.id))
+                        || self.server.available_commands_received.contains(&s.id))
             }) {
                 return session.available_commands.clone();
             }
         }
-        if let Some(cached) = self.provider_reported_commands.get(&(provider, None)) {
+        if let Some(cached) = self
+            .server
+            .provider_reported_commands
+            .get(&(provider, None))
+        {
             return cached.clone();
         }
         Vec::new()
@@ -485,6 +496,7 @@ impl Launcher {
         self.provider_page.reset_transient_state();
         // Sync the binary path input to this provider's current override.
         let override_value = self
+            .server
             .state
             .provider_binary_overrides
             .get(&provider)
@@ -593,7 +605,11 @@ impl Launcher {
     fn current_inspection_context(&self, provider: ProviderKind) -> ProviderInspectionContext {
         (
             self.active_provider_project_root(),
-            self.state.provider_binary_overrides.get(&provider).cloned(),
+            self.server
+                .state
+                .provider_binary_overrides
+                .get(&provider)
+                .cloned(),
         )
     }
 
@@ -659,7 +675,7 @@ impl Launcher {
             .insert(provider, context_key.clone());
         self.provider_page.inspection_errors.remove(&provider);
 
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         let origin = daemon.clone();
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
@@ -701,7 +717,7 @@ impl Launcher {
                 }
                 this.provider_page.inspection_pending.remove(&provider);
                 if origin.is_disconnected()
-                    || !origin.same_connection(&this.daemon.client())
+                    || !origin.same_connection(&this.server.daemon.client())
                     || this.current_inspection_context(provider) != context_key
                 {
                     cx.notify();
@@ -762,7 +778,7 @@ impl Launcher {
             session.reasoning_effort = None;
             session.service_tier = None;
             session.context_window = None;
-            self.state.last_provider = provider;
+            self.server.state.last_provider = provider;
             self.save();
             self.refresh_composer_sources(cx);
         }
@@ -810,13 +826,17 @@ impl Launcher {
     ) -> Stateful<Div> {
         let probe = self.provider_probe(provider);
         let installed = probe.is_some_and(|p| p.installed);
-        let disabled = self.state.disabled_providers.contains(&provider);
+        let disabled = self.server.state.disabled_providers.contains(&provider);
         let enabled = !disabled;
         let version = self
+            .server
             .provider_versions
             .get(&provider)
             .and_then(|v| v.as_deref());
-        let version_pending = self.provider_version_probes_pending.contains(&provider);
+        let version_pending = self
+            .server
+            .provider_version_probes_pending
+            .contains(&provider);
 
         let status_label = if !installed {
             tr!("provider_page.status_not_installed")
@@ -1293,25 +1313,36 @@ impl Launcher {
         let resolved_path = probe.filter(|p| p.installed).and_then(|p| p.path.as_ref());
         let resolved_path_full = resolved_path.map(|p| p.display().to_string());
         let resolved_path_short =
-            resolved_path.map(|p| abbreviate_home_path(p, self.home_directory.as_deref()));
+            resolved_path.map(|p| abbreviate_home_path(p, self.server.home_directory.as_deref()));
 
         let version = self
+            .server
             .provider_versions
             .get(&provider)
             .and_then(|v| v.as_deref());
-        let version_pending = self.provider_version_probes_pending.contains(&provider);
-        let checking = self.provider_detection_remaining > 0;
-        let updating = self.provider_actions.get(&provider) == Some(&ProviderAction::UpdateClient);
-        let progress = self.provider_update_progress.get(&provider).copied();
+        let version_pending = self
+            .server
+            .provider_version_probes_pending
+            .contains(&provider);
+        let checking = self.server.provider_detection_remaining > 0;
+        let updating =
+            self.server.provider_actions.get(&provider) == Some(&ProviderAction::UpdateClient);
+        let progress = self.server.provider_update_progress.get(&provider).copied();
         let cancel = progress.is_some_and(ProviderUpdateProgress::can_cancel);
         let can_update =
             cancel || self.provider_action_available(provider, ProviderAction::UpdateClient);
         let checked_label = self
+            .server
             .provider_detection_checked_at
             .filter(|_| !checking)
             .map(|checked_at| detection_checked_label(checked_at.elapsed()));
 
-        let override_value = self.state.provider_binary_overrides.get(&provider).cloned();
+        let override_value = self
+            .server
+            .state
+            .provider_binary_overrides
+            .get(&provider)
+            .cloned();
         let current_input = self
             .provider_path_input
             .read(cx)
@@ -1359,7 +1390,8 @@ impl Launcher {
         });
 
         let can_restart = self.provider_action_available(provider, ProviderAction::Restart);
-        let restarting = self.provider_actions.get(&provider) == Some(&ProviderAction::Restart);
+        let restarting =
+            self.server.provider_actions.get(&provider) == Some(&ProviderAction::Restart);
         let restart_id = format!("provider-restart-{}", provider.id());
         let restart_btn = button(
             SharedString::from(restart_id.clone()),
@@ -1904,9 +1936,10 @@ impl Launcher {
         let probe = self.provider_probe(provider);
         let models = probe.map(|p| p.models.as_slice()).unwrap_or(&[]);
         let presets = probe.map(|p| p.agent_presets.as_slice()).unwrap_or(&[]);
-        let refreshing = self.provider_actions.get(&provider)
+        let refreshing = self.server.provider_actions.get(&provider)
             == Some(&ProviderAction::RefreshModels)
             || self
+                .server
                 .provider_model_discoveries_pending
                 .contains_key(&provider);
         let can_refresh = self.provider_action_available(provider, ProviderAction::RefreshModels);
@@ -2203,9 +2236,9 @@ impl Launcher {
                 .get(&provider)
                 .copied()
                 .unwrap_or(0),
-            reported_generation: self.provider_reported_commands_generation,
-            selected_session: self.state.selected_session,
-            selected_project: self.state.selected_project,
+            reported_generation: self.server.provider_reported_commands_generation,
+            selected_session: self.server.state.selected_session,
+            selected_project: self.server.state.selected_project,
             context: self.current_inspection_context(provider),
         }
     }
@@ -2270,7 +2303,8 @@ impl Launcher {
         let mut favorites = HashSet::new();
         if section == ProviderSection::Models {
             favorites.extend(
-                self.state
+                self.device
+                    .read()
                     .favorite_models
                     .iter()
                     .filter(|fav| fav.provider == provider)
@@ -2772,7 +2806,7 @@ impl Launcher {
             );
         };
 
-        let pending = self.usage_history_pending_for.is_some();
+        let pending = self.server.usage_history_pending_for.is_some();
         let window_selector = super::settings::choice_menu(
             button(
                 "provider-usage-window",
@@ -2869,6 +2903,7 @@ impl Launcher {
         let mut content = div().flex().flex_col().gap(px(14.0));
 
         let Some(history) = self
+            .server
             .usage_history
             .as_ref()
             .filter(|h| !matches!(h.window, UsageWindow::Months(_)))
@@ -3199,7 +3234,10 @@ impl Launcher {
                 let label = if proj.path.is_empty() {
                     tr!("usage.other_sessions")
                 } else {
-                    abbreviate_home_path(Path::new(&proj.path), self.home_directory.as_deref())
+                    abbreviate_home_path(
+                        Path::new(&proj.path),
+                        self.server.home_directory.as_deref(),
+                    )
                 };
                 rows = rows.child(
                     div()

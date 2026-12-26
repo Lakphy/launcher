@@ -2,7 +2,7 @@
 //! never enumerates a path, even if the daemon happens to run on this Mac.
 use super::*;
 use launcher_client::workspace::{PickerEntry, PickerPlace, PickerSort};
-use launcher_client::{DaemonClient, WorkspaceClient, WorkspaceOperation, WorkspaceResult};
+use launcher_client::{WorkspaceClient, WorkspaceOperation, WorkspaceResult};
 use std::collections::BTreeSet;
 
 mod interaction;
@@ -111,7 +111,7 @@ struct Fields {
 
 pub(super) struct HostPicker {
     mode: HostPickerMode,
-    client: DaemonClient,
+    source: server::Connection,
     enhanced: bool,
     session: Option<Uuid>,
     workspace: Option<PathBuf>,
@@ -256,8 +256,8 @@ impl Launcher {
         cx: &mut Context<Self>,
         callback: impl FnMut(&mut Self, PathBuf, &mut Context<Self>) + 'static,
     ) {
-        let client = self.daemon.client();
-        let info = client.daemon_info();
+        let source = self.server.applied_connection();
+        let info = source.client.daemon_info();
         if !info.capabilities.iter().any(|c| c == "hostWorkspace") {
             self.show_warning_toast(tr!("file_picker.unsupported"));
             cx.notify();
@@ -277,9 +277,9 @@ impl Launcher {
         });
         self.host_picker = Some(HostPicker {
             mode,
-            client,
+            source,
             enhanced,
-            session: self.state.selected_session,
+            session: self.server.state.selected_session,
             workspace: workspace.clone(),
             owner_root: self.selected_workspace_path().map(Path::to_owned),
             folder: None,
@@ -344,11 +344,7 @@ impl Launcher {
         let Some(editor) = self.right_panel_file_editors.get(&path) else {
             return;
         };
-        if editor.version.is_none()
-            || editor.reading
-            || !editor.belongs_to(&self.daemon.client())
-            || editor.workspace.as_deref() != self.selected_workspace_path()
-        {
+        if editor.reading || !editor.writable(&self.server, self.selected_workspace_path()) {
             return;
         }
         let Some(root) = editor.workspace.clone() else {
@@ -371,10 +367,9 @@ impl Launcher {
         let Some(picker) = self.host_picker.as_ref() else {
             return false;
         };
-        if picker.session != self.state.selected_session
+        if picker.session != self.server.state.selected_session
             || picker.owner_root.as_deref() != self.selected_workspace_path()
-            || !picker.client.same_connection(&self.daemon.client())
-            || picker.client.is_disconnected()
+            || !self.server.accepts(&picker.source)
         {
             self.host_picker = None;
             self.show_warning_toast(tr!("file_picker.daemon_disconnected"));
@@ -507,9 +502,12 @@ impl Launcher {
         for input in [&fields.name, &fields.prompt] {
             input.update(cx, |input, _| input.set_read_only(true));
         }
-        let client = WorkspaceClient::new(picker.client.clone());
+        let client = WorkspaceClient::new(picker.source.client.clone());
+        self.editor_activity.changed();
+        let write = self.editor_activity.begin_write();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
+            let _write = write;
             let result = cx
                 .background_executor()
                 .spawn(async move { client.request(operation) })

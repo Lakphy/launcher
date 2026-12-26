@@ -146,7 +146,12 @@ impl Launcher {
         };
         let provider = self.active_composer_provider();
         let reported = self.reported_commands_for_provider(provider);
-        let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
+        let binary_override = self
+            .server
+            .state
+            .provider_binary_overrides
+            .get(&provider)
+            .cloned();
 
         let command_key = (provider, project_path.clone(), binary_override.clone());
         match self
@@ -185,7 +190,7 @@ impl Launcher {
                     self.composer_autocomplete.results.borrow_mut().take();
                 }
                 let path = project_path.clone();
-                let daemon = self.daemon.clone();
+                let daemon = self.server.daemon.clone();
                 cx.spawn(async move |launcher, cx| {
                     let result = cx
                         .background_executor()
@@ -233,7 +238,11 @@ impl Launcher {
                                     } else if launcher.selected_workspace_path()
                                         == Some(command_key.1.as_path())
                                         && launcher.active_composer_provider() == provider
-                                        && launcher.state.provider_binary_overrides.get(&provider)
+                                        && launcher
+                                            .server
+                                            .state
+                                            .provider_binary_overrides
+                                            .get(&provider)
                                             == command_key.2.as_ref()
                                     {
                                         launcher.slash_command_index_loading = false;
@@ -311,7 +320,7 @@ impl Launcher {
                     self.mention_file_index_path = None;
                 }
                 let path = project_path.clone();
-                let daemon = self.daemon.clone();
+                let daemon = self.server.daemon.clone();
                 cx.spawn(async move |launcher, cx| {
                     let result = cx
                         .background_executor()
@@ -384,7 +393,12 @@ impl Launcher {
             .map(std::path::Path::to_path_buf)
         {
             let provider = self.active_composer_provider();
-            let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
+            let binary_override = self
+                .server
+                .state
+                .provider_binary_overrides
+                .get(&provider)
+                .cloned();
             self.slash_commands
                 .invalidate(&(provider, path.clone(), binary_override));
             self.mention_files.invalidate(&path);

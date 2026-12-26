@@ -21,74 +21,97 @@ fn project_change_source(session: Option<&AgentSession>) -> Option<(Uuid, Compos
     Some((session.id, ComposerDraftKey::NewSession(session.project_id)))
 }
 
-impl Launcher {
-    pub(super) fn is_session_unread(&self, session_id: Uuid) -> bool {
-        self.state.unread_sessions.contains(&session_id)
+impl server::Connection {
+    pub(super) fn supports_session_heads(&self) -> bool {
+        self.client
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|c| c == "sessionHeads")
     }
 
-    pub(super) fn mark_session_unread_if_unseen(&mut self, session_id: Uuid) {
-        let viewing_now =
-            self.active_page.is_none() && self.state.selected_session == Some(session_id);
+    pub(super) fn session_exists(&self, session_id: Uuid) -> bool {
+        use launcher_client::{Command, ResponsePayload};
+        if self.supports_session_heads() {
+            matches!(
+                self.client
+                    .request(session_id, Uuid::nil(), Command::SessionHead),
+                Ok(ResponsePayload::SessionHead {
+                    deleted: false,
+                    revision: 1..,
+                    ..
+                })
+            )
+        } else {
+            matches!(
+                self.client.request(
+                    session_id,
+                    Uuid::nil(),
+                    Command::HydrateSession { session_id }
+                ),
+                Ok(ResponsePayload::Session { session: Some(_) })
+            )
+        }
+    }
+}
+
+impl Launcher {
+    pub(super) fn is_session_unread(&self, session_id: Uuid) -> bool {
+        self.server.state.unread_sessions.contains(&session_id)
+    }
+
+    pub(super) fn mark_session_unread_if_unseen(&mut self, session_id: Uuid, cx: &App) {
+        let viewing_now = self.window_active(cx)
+            && self.active_page.is_none()
+            && self.server.state.selected_session == Some(session_id);
         if !viewing_now {
-            self.state.unread_sessions.insert(session_id);
+            self.server.state.unread_sessions.insert(session_id);
         }
     }
 
     pub(super) fn clear_session_unread(&mut self, session_id: Uuid) -> bool {
-        self.state.unread_sessions.remove(&session_id)
+        self.server.state.unread_sessions.remove(&session_id)
     }
 
     pub(super) fn clear_selected_session_unread(&mut self) {
-        if let Some(session_id) = self.state.selected_session
-            && self.state.unread_sessions.remove(&session_id)
+        if let Some(session_id) = self.server.state.selected_session
+            && self.server.state.unread_sessions.remove(&session_id)
         {
             self.save();
         }
     }
 
-    pub(crate) fn open_task_from_notification(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn open_task_from_notification(
+        &mut self,
+        target: registry::SessionKey,
+        cx: &mut Context<Self>,
+    ) {
+        if target.server != self.server.key() {
+            return;
+        }
+        let session_id = target.session_id;
         // A notification is only a navigation hint. Do not act on a cached
         // challenge, or display a removed session from a previous connection.
-        let client = self.daemon.client();
-        let original = self.state.selected_session;
+        let source = self.server.connection();
+        let original = self.server.state.selected_session;
+        let request = Uuid::new_v4();
+        self.pending_notification = Some(request);
         cx.spawn(async move |this, cx| {
-            let probe = client.clone();
+            let probe = source.clone();
             let live = cx
                 .background_executor()
-                .spawn(async move {
-                    use launcher_client::{Command, ResponsePayload};
-                    if probe
-                        .daemon_info()
-                        .capabilities
-                        .iter()
-                        .any(|c| c == "sessionHeads")
-                    {
-                        matches!(
-                            probe.request(session_id, Uuid::nil(), Command::SessionHead),
-                            Ok(ResponsePayload::SessionHead {
-                                deleted: false,
-                                revision: 1..,
-                                ..
-                            })
-                        )
-                    } else {
-                        matches!(
-                            probe.request(
-                                session_id,
-                                Uuid::nil(),
-                                Command::HydrateSession { session_id }
-                            ),
-                            Ok(ResponsePayload::Session { session: Some(_) })
-                        )
-                    }
-                })
+                .spawn(async move { probe.session_exists(session_id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !client.same_connection(&this.daemon.client()) || client.is_disconnected() {
+                if this.pending_notification != Some(request) {
                     return;
                 }
-                client.retry_snapshots(HashSet::from([session_id]));
-                if live && this.state.selected_session == original {
+                this.pending_notification = None;
+                if !this.server.accepts(&source) {
+                    return;
+                }
+                source.client.retry_snapshots(HashSet::from([session_id]));
+                if live && this.server.state.selected_session == original {
                     this.select_session(session_id, cx);
                 }
             });
@@ -97,8 +120,8 @@ impl Launcher {
     }
 
     pub(super) fn select_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
-        self.state.selected_project = Some(project_id);
-        self.create_session_for(project_id, self.state.last_provider, cx);
+        self.server.state.selected_project = Some(project_id);
+        self.create_session_for(project_id, self.server.state.last_provider, cx);
     }
 
     pub(super) fn select_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
@@ -111,7 +134,9 @@ impl Launcher {
         transition: SessionActivationTransition,
         cx: &mut Context<Self>,
     ) {
+        self.pending_notification = None;
         if !self
+            .server
             .state
             .sessions
             .iter()
@@ -124,6 +149,7 @@ impl Launcher {
         }
         self.reveal_sidebar_session(session_id);
         let needs_hydration = self
+            .server
             .state
             .sessions
             .iter()
@@ -154,9 +180,9 @@ impl Launcher {
         match transition {
             SessionActivationTransition::Visit => self
                 .session_navigation
-                .visit(self.state.selected_session, session_id),
+                .visit(self.server.state.selected_session, session_id),
             SessionActivationTransition::Back { from } => {
-                if self.state.selected_session != Some(from)
+                if self.server.state.selected_session != Some(from)
                     || self.session_navigation.back_target() != Some(session_id)
                 {
                     return;
@@ -164,7 +190,7 @@ impl Launcher {
                 let _ = self.session_navigation.go_back(from);
             }
             SessionActivationTransition::Forward { from } => {
-                if self.state.selected_session != Some(from)
+                if self.server.state.selected_session != Some(from)
                     || self.session_navigation.forward_target() != Some(session_id)
                 {
                     return;
@@ -181,20 +207,24 @@ impl Launcher {
     /// current selection stays rendered until the requested session is whole.
     pub(super) fn ensure_session_loaded(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         let needs_hydration = self
+            .server
             .state
             .sessions
             .iter()
             .find(|session| session.id == session_id)
             .is_some_and(|session| !session.detail_loaded);
-        if !needs_hydration || !self.session_hydrations.insert(session_id) {
+        if !needs_hydration || self.server.session_hydrations.contains_key(&session_id) {
             return;
         }
-        let daemon = self.daemon.clone();
+        let request = Uuid::new_v4();
+        self.server.session_hydrations.insert(session_id, request);
+        let source = self.server.connection();
+        let client = source.client.clone();
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match launcher_client::persistence::hydrate_session(&daemon, session_id)? {
+                    match launcher_client::persistence::hydrate_session_from(&client, session_id)? {
                         Some(session) => Ok(session),
                         None => {
                             anyhow::bail!("the task no longer exists")
@@ -203,16 +233,42 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                launcher.session_hydrations.remove(&session_id);
+                if launcher.server.session_hydrations.get(&session_id) != Some(&request) {
+                    return;
+                }
+                launcher.server.session_hydrations.remove(&session_id);
+                if !launcher.server.accepts(&source) {
+                    // Finish a superseded selection even if the new catalog
+                    // already hydrated its row. Never leave a stale spinner
+                    // blocking navigation after a disconnect.
+                    let online = !launcher.server.daemon.client().is_disconnected();
+                    if let Some(pending) = launcher
+                        .pending_session_activation
+                        .take_if(|p| p.session_id == session_id)
+                    {
+                        if online {
+                            launcher.request_session_activation(session_id, pending.transition, cx);
+                        }
+                        cx.notify();
+                    } else if online {
+                        launcher.ensure_session_loaded(session_id, cx);
+                    }
+                    return;
+                }
                 match result {
                     Ok(session) => {
                         let replaced = if let Some(existing) = launcher
+                            .server
                             .state
                             .sessions
                             .iter_mut()
                             .find(|existing| existing.id == session_id)
                         {
-                            *existing = session;
+                            // An attachment or replay may have installed a
+                            // newer full projection while this read ran.
+                            if !existing.detail_loaded {
+                                *existing = session;
+                            }
                             true
                         } else {
                             false
@@ -225,7 +281,7 @@ impl Launcher {
                         }
                         if replaced && let Some(pending) = pending {
                             launcher.finish_session_activation(session_id, pending.transition, cx);
-                        } else if launcher.state.selected_session == Some(session_id) {
+                        } else if launcher.server.state.selected_session == Some(session_id) {
                             launcher.reset_visible_state();
                             launcher.reset_transcript_rows(launcher.transcript_row_count());
                             launcher.refresh_composer_sources(cx);
@@ -248,15 +304,19 @@ impl Launcher {
     }
 
     fn activate_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        let session_changed = self.state.selected_session != Some(session_id);
+        let session_changed = self.server.state.selected_session != Some(session_id);
         if session_changed {
             self.pending_window_command = None;
             self.dismiss_commit_dialog();
             self.capture_and_save_current_composer_draft(cx);
             self.store_selected_right_panel_state();
         }
-        self.state.selected_session = Some(session_id);
-        self.state.unread_sessions.remove(&session_id);
+        self.server.state.selected_session = Some(session_id);
+        // Window activation is asynchronous on some platforms. If it comes
+        // later, the activation observer will acknowledge the visible task.
+        if self.window_active(cx) {
+            self.server.state.unread_sessions.remove(&session_id);
+        }
         self.task_switcher.record_access(session_id);
         if let Some((
             project_id,
@@ -277,13 +337,13 @@ impl Launcher {
                 session.context_window.clone(),
             )
         }) {
-            self.state.selected_project = Some(project_id);
-            self.state.last_provider = provider;
-            self.state.last_runtime_mode = runtime_mode;
-            self.state.last_model = model;
-            self.state.last_reasoning_effort = reasoning_effort;
-            self.state.last_service_tier = service_tier;
-            self.state.last_context_window = context_window;
+            self.server.state.selected_project = Some(project_id);
+            self.server.state.last_provider = provider;
+            self.server.state.last_runtime_mode = runtime_mode;
+            self.server.state.last_model = model;
+            self.server.state.last_reasoning_effort = reasoning_effort;
+            self.server.state.last_service_tier = service_tier;
+            self.server.state.last_context_window = context_window;
         }
         if self
             .selected_session()
@@ -325,7 +385,7 @@ impl Launcher {
     /// expire on a timer, they are dropped at the moments the answer plausibly
     /// moved — coming back to the window, or a turn finishing.
     pub(super) fn invalidate_workspace_queries(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_branch_scan.invalidate();
+        self.server.git.sidebar_branch_scan.invalidate();
         self.invalidate_selected_workspace_queries(cx);
     }
 
@@ -338,8 +398,8 @@ impl Launcher {
         else {
             return;
         };
-        self.branch_snapshots.invalidate(&workspace_path);
-        self.repository_card.invalidate(&workspace_path);
+        self.server.git.branch_snapshots.invalidate(&workspace_path);
+        self.invalidate_repositories(&workspace_path);
         self.refresh_workspace_surfaces(cx);
         self.invalidate_composer_sources(cx);
         if self.right_panel_visible || render::should_render_empty_state(self.selected_session()) {
@@ -354,6 +414,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if let Some(draft_id) = self
+            .server
             .state
             .sessions
             .iter()
@@ -367,11 +428,11 @@ impl Launcher {
         // `last_runtime_mode` covers launch and the few creation paths without
         // a selected source task.
         let runtime_mode =
-            new_task_runtime_mode(self.selected_session(), self.state.last_runtime_mode);
-        let mut session = self.state.new_session(project_id, provider);
+            new_task_runtime_mode(self.selected_session(), self.server.state.last_runtime_mode);
+        let mut session = self.server.state.new_session(project_id, provider);
         session.runtime_mode = runtime_mode;
         let id = session.id;
-        self.state.push_session(session);
+        self.server.state.push_session(session);
         self.select_session(id, cx);
     }
 
@@ -382,8 +443,8 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         // A menu callback may outlive its draft or its branch snapshot.
-        if self.state.selected_session != Some(session_id)
-            || self.promptless_runtime_starts.contains(&session_id)
+        if self.server.state.selected_session != Some(session_id)
+            || self.server.promptless_runtime_starts.contains(&session_id)
             || (workspace.is_worktree() && !self.workspace_has_checkout())
         {
             return;
@@ -400,12 +461,17 @@ impl Launcher {
     }
 
     pub(super) fn remove_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        if self.response_fork_preparations.contains_key(&session_id) {
+        if self
+            .server
+            .response_fork_preparations
+            .contains_key(&session_id)
+        {
             self.show_warning_toast(tr!("session.response_fork_in_progress"));
             cx.notify();
             return;
         }
         let Some(index) = self
+            .server
             .state
             .sessions
             .iter()
@@ -413,27 +479,28 @@ impl Launcher {
         else {
             return;
         };
-        let project_id = self.state.sessions[index].project_id;
+        let project_id = self.server.state.sessions[index].project_id;
         let composer_draft_key =
-            crate::persistence::ComposerDraftKey::for_session(&self.state.sessions[index]);
+            crate::persistence::ComposerDraftKey::for_session(&self.server.state.sessions[index]);
         let projectless = self
+            .server
             .state
             .projects
             .iter()
             .find(|project| project.id == project_id)
             .is_some_and(Project::is_projectless);
-        let was_selected = self.state.selected_session == Some(session_id);
-        self.submission_preparations.remove(&session_id);
-        self.promptless_runtime_starts.remove(&session_id);
-        self.pending_goal_operations.remove(&session_id);
-        self.goal_observed_at.remove(&session_id);
+        let was_selected = self.server.state.selected_session == Some(session_id);
+        self.server.submission_preparations.remove(&session_id);
+        self.server.promptless_runtime_starts.remove(&session_id);
+        self.server.pending_goal_operations.remove(&session_id);
+        self.server.goal_observed_at.remove(&session_id);
         self.reset_session_runtime(session_id);
-        self.background_work.remove(&session_id);
+        self.server.background_work.remove(&session_id);
         self.remove_right_panel_session_state(session_id);
         self.remove_composer_draft(composer_draft_key, cx);
-        self.state.unread_sessions.remove(&session_id);
-        self.state.sessions.remove(index);
-        if let Err(error) = self.store.remove_session(session_id) {
+        self.server.state.unread_sessions.remove(&session_id);
+        self.server.state.sessions.remove(index);
+        if let Err(error) = self.server.queue_removal(session_id) {
             self.show_toast(tr!("errors.save_local_state", error = error));
         }
         if self
@@ -445,6 +512,7 @@ impl Launcher {
         self.session_navigation.remove(session_id);
         self.task_switcher.remove(session_id);
         let project_still_used = self
+            .server
             .state
             .sessions
             .iter()
@@ -454,17 +522,19 @@ impl Launcher {
                 crate::persistence::ComposerDraftKey::NewSession(project_id),
                 cx,
             );
-            self.state
+            self.server
+                .state
                 .projects
                 .retain(|project| project.id != project_id);
-            if self.state.selected_project == Some(project_id) {
-                self.state.selected_project = None;
+            if self.server.state.selected_project == Some(project_id) {
+                self.server.state.selected_project = None;
             }
         }
 
         if was_selected {
-            self.state.selected_session = None;
+            self.server.state.selected_session = None;
             let next_session = self
+                .server
                 .state
                 .sessions
                 .iter()
@@ -476,7 +546,7 @@ impl Launcher {
             } else if projectless {
                 self.create_projectless_session(cx);
             } else {
-                self.create_session_for(project_id, self.state.last_provider, cx);
+                self.create_session_for(project_id, self.server.state.last_provider, cx);
             }
         } else {
             self.save();
@@ -499,11 +569,11 @@ impl Launcher {
             Some((project_id, false)) => {
                 if let Some(session_id) = self
                     .session_navigation
-                    .remembered_new_task(&self.state.sessions, project_id)
+                    .remembered_new_task(&self.server.state.sessions, project_id)
                 {
                     self.select_session(session_id, cx);
                 } else {
-                    self.create_session_for(project_id, self.state.last_provider, cx);
+                    self.create_session_for(project_id, self.server.state.last_provider, cx);
                 }
             }
             None => self.create_projectless_session(cx),
@@ -608,7 +678,7 @@ impl Launcher {
         } else if !render::should_render_empty_state(self.selected_session())
             && let Some(path) = self.selected_workspace_path().map(Path::to_owned)
         {
-            self.repository_card.invalidate(&path);
+            self.invalidate_repositories(&path);
         }
         self.right_panel_slide = if self.active_page.is_none() {
             self.begin_panel_slide(self.right_panel_rendered_width, cx)
@@ -620,11 +690,14 @@ impl Launcher {
     }
 
     pub(super) fn persist_panel_layout(&mut self) {
-        self.state.sidebar_visible = self.sidebar_visible;
-        self.state.right_panel_visible = self.right_panel_visible;
-        self.state.sidebar_width = self.sidebar_width;
-        self.state.right_panel_width = self.right_panel_width;
-        self.save();
+        {
+            let mut preferences = self.device.edit();
+            preferences.sidebar_visible = self.sidebar_visible;
+            preferences.right_panel_visible = self.right_panel_visible;
+            preferences.sidebar_width = self.sidebar_width;
+            preferences.right_panel_width = self.right_panel_width;
+        }
+        self.save_device_preferences();
     }
 
     /// Mirror the live window frame into persisted state; disk waits for the
@@ -640,9 +713,9 @@ impl Launcher {
         if !window.is_window_active() {
             return;
         }
-        let previous = self.state.window_state;
+        let previous = self.device.read().window_state;
         let display = window.display(cx).and_then(|display| display.uuid().ok());
-        self.state.window_state = Some(match window.window_bounds() {
+        self.device.edit().window_state = Some(match window.window_bounds() {
             WindowBounds::Fullscreen(restore) => {
                 previous.unwrap_or_else(|| persisted_window_state(restore, false, display))
             }
@@ -800,7 +873,7 @@ impl Launcher {
             return;
         }
 
-        let Some(current) = self.state.selected_session else {
+        let Some(current) = self.server.state.selected_session else {
             return;
         };
         if let Some(target) = self.session_navigation.back_target() {
@@ -831,7 +904,7 @@ impl Launcher {
             return;
         }
 
-        let Some(current) = self.state.selected_session else {
+        let Some(current) = self.server.state.selected_session else {
             return;
         };
         if let Some(target) = self.session_navigation.forward_target() {
@@ -935,15 +1008,19 @@ impl Launcher {
 
     fn selected_escape_stop_target(&self) -> Option<EscapeStopTarget> {
         let session = self.selected_session()?;
-        (!self.submission_preparations.contains_key(&session.id) && session.status.is_busy())
-            .then(|| EscapeStopTarget::for_session(session))
+        (!self
+            .server
+            .submission_preparations
+            .contains_key(&session.id)
+            && session.status.is_busy())
+        .then(|| EscapeStopTarget::for_session(session))
     }
 
     pub(super) fn reset_visible_state(&mut self) {
         self.activities_expanded.clear();
         self.clear_expanded_activities();
         self.expanded_turns.clear();
-        self.repository_card.expanded.clear();
+        self.server.git.repositories.expanded.clear();
         self.transcript_control_focuses.borrow_mut().clear();
         self.user_message_viewports.borrow_mut().clear();
         self.hovered_response_row = None;
@@ -1010,7 +1087,7 @@ impl Launcher {
     }
 
     pub(super) fn reset_session_runtime(&mut self, session_id: Uuid) {
-        if let Some(runtime) = self.runtimes.remove(&session_id) {
+        if let Some(runtime) = self.server.runtimes.remove(&session_id) {
             if !runtime.driver.daemon_runtime() {
                 runtime.driver.cancel();
             }
@@ -1033,7 +1110,7 @@ impl Launcher {
         else {
             return;
         };
-        self.state.remember_model_traits(
+        self.server.state.remember_model_traits(
             provider,
             &model,
             reasoning_effort,
@@ -1062,7 +1139,7 @@ impl Launcher {
 
         self.remember_selected_model_traits();
         let (reasoning_effort, service_tier, context_window) =
-            self.state.model_traits_for(provider, &model);
+            self.server.state.model_traits_for(provider, &model);
         if let Some(session) = self.selected_session_mut() {
             session.provider = provider;
             session.model = Some(model.clone());
@@ -1073,11 +1150,11 @@ impl Launcher {
             session.reasoning_effort.clone_from(&reasoning_effort);
             session.service_tier.clone_from(&service_tier);
             session.context_window.clone_from(&context_window);
-            self.state.last_provider = provider;
-            self.state.last_model = Some(model);
-            self.state.last_reasoning_effort = reasoning_effort;
-            self.state.last_service_tier = service_tier;
-            self.state.last_context_window = context_window;
+            self.server.state.last_provider = provider;
+            self.server.state.last_model = Some(model);
+            self.server.state.last_reasoning_effort = reasoning_effort;
+            self.server.state.last_service_tier = service_tier;
+            self.server.state.last_context_window = context_window;
             self.model_picker_tab = ModelPickerTab::Provider(provider);
             // A different provider is a different binary and protocol; only a
             // model change within one provider can be applied in session.
@@ -1172,19 +1249,20 @@ impl Launcher {
         model: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self
-            .state
+        let mut prefs = self.device.edit();
+        if let Some(index) = prefs
             .favorite_models
             .iter()
             .position(|favorite| favorite.provider == provider && favorite.model == model)
         {
-            self.state.favorite_models.remove(index);
+            prefs.favorite_models.remove(index);
         } else {
-            self.state
+            prefs
                 .favorite_models
                 .push(FavoriteModel { provider, model });
         }
-        self.save();
+        drop(prefs);
+        self.save_device_preferences();
         cx.notify();
     }
 
@@ -1196,7 +1274,7 @@ impl Launcher {
         else {
             return;
         };
-        let remembered_changed = self.state.last_runtime_mode != mode;
+        let remembered_changed = self.server.state.last_runtime_mode != mode;
         if session_changed {
             self.selected_session_mut()
                 .expect("selected session still exists")
@@ -1204,7 +1282,7 @@ impl Launcher {
             self.apply_session_options(session_id, cx);
         }
         if session_changed || remembered_changed {
-            self.state.last_runtime_mode = mode;
+            self.server.state.last_runtime_mode = mode;
             self.save();
             cx.notify();
         }
@@ -1216,7 +1294,7 @@ impl Launcher {
         {
             let session_id = session.id;
             session.reasoning_effort = Some(effort.clone());
-            self.state.last_reasoning_effort = Some(effort);
+            self.server.state.last_reasoning_effort = Some(effort);
             self.remember_selected_model_traits();
             self.apply_session_options(session_id, cx);
             self.save();
@@ -1230,7 +1308,7 @@ impl Launcher {
         {
             let session_id = session.id;
             session.service_tier = Some(tier.clone());
-            self.state.last_service_tier = Some(tier);
+            self.server.state.last_service_tier = Some(tier);
             self.remember_selected_model_traits();
             self.apply_session_options(session_id, cx);
             self.save();
@@ -1244,7 +1322,7 @@ impl Launcher {
         {
             let session_id = session.id;
             session.context_window = Some(window.clone());
-            self.state.last_context_window = Some(window);
+            self.server.state.last_context_window = Some(window);
             self.remember_selected_model_traits();
             self.apply_session_options(session_id, cx);
             self.save();
@@ -1283,17 +1361,22 @@ impl Launcher {
 
     pub(super) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         self.escape_stop_confirmation.clear();
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
         // Workspace and provider preparation cannot be interrupted safely. The
         // composer deliberately shows a spinner rather than Stop until the
         // provider runtime exists, and the keyboard action follows the same
         // boundary.
-        if self.submission_preparations.contains_key(&session_id) {
+        if self
+            .server
+            .submission_preparations
+            .contains_key(&session_id)
+        {
             return;
         }
         let retain_runtime = self
+            .server
             .state
             .sessions
             .iter()
@@ -1303,11 +1386,12 @@ impl Launcher {
         // Goal operations queued behind a starting runtime would set the
         // objective after this stop and begin pursuing it; the user asked to
         // stop, so they leave with the turn.
-        self.pending_goal_operations.remove(&session_id);
-        if let Some(runtime) = self.runtimes.get(&session_id)
+        self.server.pending_goal_operations.remove(&session_id);
+        if let Some(runtime) = self.server.runtimes.get(&session_id)
             && runtime.driver.daemon_runtime()
         {
             if let Some(turn_id) = self
+                .server
                 .state
                 .sessions
                 .iter()
@@ -1316,12 +1400,14 @@ impl Launcher {
             {
                 runtime.driver.cancel_turn(turn_id);
             }
-            self.pending_queue_drains.retain(|id| *id != session_id);
+            self.server
+                .pending_queue_drains
+                .retain(|id| *id != session_id);
             // Only a committed cancellation changes the projection. A
             // buffered completion may already belong to the previous turn.
             return;
         }
-        let mut runtime = self.runtimes.remove(&session_id);
+        let mut runtime = self.server.runtimes.remove(&session_id);
         if let Some(runtime) = runtime.as_ref() {
             runtime.driver.cancel();
             if retain_runtime {
@@ -1345,8 +1431,11 @@ impl Launcher {
                 }
             }
         }
-        self.pending_queue_drains.retain(|id| *id != session_id);
+        self.server
+            .pending_queue_drains
+            .retain(|id| *id != session_id);
         let has_active_turn = self
+            .server
             .state
             .sessions
             .iter()
@@ -1367,7 +1456,7 @@ impl Launcher {
         }
         if has_active_turn {
             let needs_fallback = !self.turn_has_assistant_message(session_id);
-            if let Some(session) = self.state.session_mut(session_id) {
+            if let Some(session) = self.server.state.session_mut(session_id) {
                 session.status = SessionStatus::Idle;
                 if needs_fallback {
                     session.push_message(MessageRole::Assistant, tr!("session.stopped"));
@@ -1385,7 +1474,7 @@ impl Launcher {
         // remain resident so Launcher can keep observing and stopping it.
         if retain_runtime && keep_runtime {
             if let Some(runtime) = runtime.take() {
-                self.runtimes.insert(session_id, runtime);
+                self.server.runtimes.insert(session_id, runtime);
             }
         } else if let Some(runtime) = runtime {
             runtime.driver.close();
@@ -1401,28 +1490,14 @@ impl Launcher {
         option_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
-        let Some(runtime) = self.runtimes.get_mut(&session_id) else {
-            return;
-        };
-        if !runtime
-            .pending_permission
-            .as_ref()
-            .is_some_and(|p| p.request_id == request_id)
+        if !self
+            .server
+            .respond_permission(session_id, request_id, option_id)
         {
             return;
-        }
-        runtime.driver.respond(request_id, option_id);
-        runtime.controls_changed_at = Instant::now();
-        runtime.pending_permission = None;
-        // This is an optimistic display change. The daemon commits the
-        // answer. Marking a local edit here would block its resync on error.
-        if runtime.pending_user_input.is_none()
-            && let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
-        {
-            session.status = SessionStatus::Working;
         }
         cx.notify();
     }
@@ -1448,10 +1523,11 @@ impl Launcher {
         answer: impl AsRef<str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
         let Some(pending) = self
+            .server
             .runtimes
             .get_mut(&session_id)
             .and_then(|runtime| runtime.pending_user_input.as_mut())
@@ -1487,10 +1563,11 @@ impl Launcher {
     }
 
     pub(super) fn select_user_input_option(&mut self, label: String, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
         let Some(pending) = self
+            .server
             .runtimes
             .get_mut(&session_id)
             .and_then(|runtime| runtime.pending_user_input.as_mut())
@@ -1524,10 +1601,11 @@ impl Launcher {
     }
 
     pub(super) fn previous_user_input(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
         let Some(pending) = self
+            .server
             .runtimes
             .get_mut(&session_id)
             .and_then(|runtime| runtime.pending_user_input.as_mut())
@@ -1543,11 +1621,12 @@ impl Launcher {
     }
 
     pub(super) fn advance_user_input(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
         let should_submit = {
             let Some(pending) = self
+                .server
                 .runtimes
                 .get_mut(&session_id)
                 .and_then(|runtime| runtime.pending_user_input.as_mut())
@@ -1587,31 +1666,11 @@ impl Launcher {
     /// Cancel only the prompt that was on screen when the button was built.
     /// Codex maps an empty response to cancellation, discarding partial input.
     pub(super) fn finish_user_input(&mut self, cancel: Option<&str>, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.server.state.selected_session else {
             return;
         };
-        let Some(runtime) = self.runtimes.get_mut(&session_id) else {
+        if !self.server.finish_user_input(session_id, cancel) {
             return;
-        };
-        let Some(pending) = runtime
-            .pending_user_input
-            .take_if(|pending| cancel.is_none_or(|request_id| pending.request_id == request_id))
-        else {
-            return;
-        };
-        let answers = if cancel.is_some() {
-            Vec::new()
-        } else {
-            pending.answers()
-        };
-        runtime
-            .driver
-            .respond_user_input(pending.request_id, answers);
-        runtime.controls_changed_at = Instant::now();
-        if runtime.pending_permission.is_none()
-            && let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
-        {
-            session.status = SessionStatus::Working;
         }
         self.user_input_answer
             .update(cx, |input, cx| input.clear(cx));
@@ -1620,9 +1679,10 @@ impl Launcher {
 
     pub(super) fn bring_computer_use_to_front(&mut self, window_id: u64, cx: &mut Context<Self>) {
         if let Some(runtime) = self
+            .server
             .state
             .selected_session
-            .and_then(|session_id| self.runtimes.get_mut(&session_id))
+            .and_then(|session_id| self.server.runtimes.get_mut(&session_id))
             && let Some(index) = runtime.computer_use_previews.iter().position(|preview| {
                 preview
                     .target
@@ -1638,9 +1698,10 @@ impl Launcher {
 
     pub(super) fn dismiss_computer_use(&mut self, window_id: u64, cx: &mut Context<Self>) {
         if let Some(runtime) = self
+            .server
             .state
             .selected_session
-            .and_then(|session_id| self.runtimes.get_mut(&session_id))
+            .and_then(|session_id| self.server.runtimes.get_mut(&session_id))
         {
             if let Some(preview) = runtime.computer_use_previews.iter_mut().find(|preview| {
                 preview
@@ -1657,9 +1718,9 @@ impl Launcher {
                     .computer_use_previews
                     .iter()
                     .all(|preview| !preview.visible)
-                    && let Some(session_id) = self.state.selected_session
+                    && let Some(session_id) = self.server.state.selected_session
                 {
-                    let _ = self.daemon.client().notify(
+                    let _ = self.server.daemon.client().notify(
                         session_id,
                         runtime.runtime_id,
                         launcher_client::Command::WatchComputerUse { watching: false },
@@ -1672,7 +1733,7 @@ impl Launcher {
 
     pub(super) fn add_project(&mut self, cx: &mut Context<Self>) {
         self.pick_host_path(HostPickerMode::Directory, None, cx, |this, path, cx| {
-            let client = this.daemon.client();
+            let client = this.server.daemon.client();
             let workspace = launcher_client::WorkspaceClient::new(client.clone());
             cx.spawn(async move |this, cx| {
                 let result = cx
@@ -1680,17 +1741,26 @@ impl Launcher {
                     .spawn(async move { workspace.ensure_project(path) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if !client.same_connection(&this.daemon.client()) || client.is_disconnected() {
+                    if !client.same_connection(&this.server.daemon.client())
+                        || client.is_disconnected()
+                    {
                         return;
                     }
                     match result {
-                        Ok(project) if this.state.projects.iter().any(|p| p.id == project.id) => {
+                        Ok(project)
+                            if this
+                                .server
+                                .state
+                                .projects
+                                .iter()
+                                .any(|p| p.id == project.id) =>
+                        {
                             this.select_project(project.id, cx)
                         }
                         Ok(project) => {
                             let id = project.id;
-                            this.state.projects.push(project);
-                            this.create_session_for(id, this.state.last_provider, cx);
+                            this.server.state.projects.push(project);
+                            this.create_session_for(id, this.server.state.last_provider, cx);
                         }
                         Err(error) => {
                             this.show_toast(error.to_string());
@@ -1721,12 +1791,13 @@ impl Launcher {
     ) {
         let draft = source.map(|(_, key)| key);
         if let Some(draft_id) =
-            self.state
+            self.server
+                .state
                 .sessions
                 .iter()
                 .find(|session| {
                     !session.has_started()
-                        && self.state.projects.iter().any(|project| {
+                        && self.server.state.projects.iter().any(|project| {
                             project.id == session.project_id && project.is_projectless()
                         })
                 })
@@ -1737,7 +1808,7 @@ impl Launcher {
             return;
         }
 
-        let client = self.daemon.client();
+        let client = self.server.daemon.client();
         let workspace = launcher_client::WorkspaceClient::new(client.clone());
         cx.spawn(async move |launcher, cx| {
             let result = cx
@@ -1756,7 +1827,9 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                if !client.same_connection(&launcher.daemon.client()) || client.is_disconnected() {
+                if !client.same_connection(&launcher.server.daemon.client())
+                    || client.is_disconnected()
+                {
                     return;
                 }
                 if source.is_some()
@@ -1768,10 +1841,20 @@ impl Launcher {
                 match result {
                     Ok(project) => {
                         let project_id = project.id;
-                        if !launcher.state.projects.iter().any(|p| p.id == project_id) {
-                            launcher.state.projects.push(project);
+                        if !launcher
+                            .server
+                            .state
+                            .projects
+                            .iter()
+                            .any(|p| p.id == project_id)
+                        {
+                            launcher.server.state.projects.push(project);
                         }
-                        launcher.create_session_for(project_id, launcher.state.last_provider, cx);
+                        launcher.create_session_for(
+                            project_id,
+                            launcher.server.state.last_provider,
+                            cx,
+                        );
                         launcher.move_composer_draft_after_project_change(draft, cx);
                     }
                     Err(error) => {

@@ -268,15 +268,16 @@ impl BackgroundWorkRegistry {
 
 impl Launcher {
     fn history_mut(&mut self, session_id: Uuid) -> Option<&mut History> {
-        self.background_work
+        self.server
+            .background_work
             .get_mut(&session_id)?
             .history
             .as_deref_mut()
     }
 
     pub(in crate::app) fn close_subagent_history(&mut self) {
-        if let Some(id) = self.state.selected_session
-            && let Some(registry) = self.background_work.get_mut(&id)
+        if let Some(id) = self.server.state.selected_session
+            && let Some(registry) = self.server.background_work.get_mut(&id)
         {
             registry.history = None;
         }
@@ -288,10 +289,10 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.selected_session != Some(id) {
+        if self.server.state.selected_session != Some(id) {
             return;
         }
-        self.background_work.entry(id).or_default().history = Some(Box::default());
+        self.server.background_work.entry(id).or_default().history = Some(Box::default());
         self.open_right_panel_surface(RightPanelSurface::SubagentHistory, cx);
         self.load_history(id, window, cx);
     }
@@ -313,7 +314,7 @@ impl Launcher {
         command: Command,
         cx: &mut Context<Self>,
     ) {
-        let daemon = self.daemon.clone();
+        let daemon = self.server.daemon.clone();
         cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
@@ -324,7 +325,7 @@ impl Launcher {
                 // tab can finish loading without changing the visible one.
                 if let Some(history) = this.history_mut(id)
                     && history.apply(request_id, page)
-                    && this.state.selected_session == Some(id)
+                    && this.server.state.selected_session == Some(id)
                 {
                     cx.notify();
                 }
@@ -341,7 +342,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.selected_session != Some(id) {
+        if self.server.state.selected_session != Some(id) {
             return;
         }
         let Some(history) = self.history_mut(id) else {
@@ -362,7 +363,7 @@ impl Launcher {
     }
 
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.state.selected_session
+        if let Some(id) = self.server.state.selected_session
             && let Some(history) = self.history_mut(id)
             && history.detail.is_some()
         {
@@ -375,7 +376,7 @@ impl Launcher {
     }
 
     fn history_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.state.selected_session else {
+        let Some(id) = self.server.state.selected_session else {
             return;
         };
         let Some(history) = self.history_mut(id) else {
@@ -399,7 +400,7 @@ impl Launcher {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let Some(id) = self.state.selected_session else {
+        let Some(id) = self.server.state.selected_session else {
             return;
         };
         let Some(history) = self.history_mut(id) else {
@@ -460,7 +461,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current(cx);
-        let Some(id) = self.state.selected_session else {
+        let Some(id) = self.server.state.selected_session else {
             return div().into_any_element();
         };
         if self.right_panel_visible
@@ -471,6 +472,7 @@ impl Launcher {
             self.fetch_history_page(id, request_id, command, cx);
         }
         let Some(history) = self
+            .server
             .background_work
             .get(&id)
             .and_then(|registry| registry.history.as_deref())

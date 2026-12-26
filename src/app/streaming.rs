@@ -23,7 +23,7 @@ pub(super) fn restored_stream_phase(session: &AgentSession) -> Option<StreamPhas
 
 impl Launcher {
     pub(super) fn finish_streaming_assistant(&mut self, session_id: Uuid) {
-        if let Some(session) = self.state.session_mut(session_id) {
+        if let Some(session) = self.server.state.session_mut(session_id) {
             for message in &mut session.messages {
                 if message.role == MessageRole::Assistant && message.streaming {
                     message.streaming = false;
@@ -43,15 +43,20 @@ impl Launcher {
             self.complete_reasoning_activity(session_id);
         }
         let continuing = previous_phase == Some(StreamPhase::Text);
-        append_text_delta_to_session(&mut self.state.sessions, session_id, continuing, delta);
+        append_text_delta_to_session(
+            &mut self.server.state.sessions,
+            session_id,
+            continuing,
+            delta,
+        );
         if !runtime.driver.authoritative_stream() {
-            self.state.mark_session_dirty(session_id);
+            self.server.state.mark_session_dirty(session_id);
         }
         runtime.stream_phase = Some(StreamPhase::Text);
     }
 
     fn complete_reasoning_activity(&mut self, session_id: Uuid) {
-        let Some(session) = self.state.session_mut(session_id) else {
+        let Some(session) = self.server.state.session_mut(session_id) else {
             return;
         };
         let reasoning = session
@@ -82,6 +87,7 @@ impl Launcher {
             self.finish_streaming_assistant(session_id);
         }
         if let Some(session) = self
+            .server
             .state
             .session_for_projection(session_id, runtime.driver.authoritative_stream())
         {
@@ -126,7 +132,7 @@ impl Launcher {
         let previous_phase = runtime.stream_phase;
         // A delayed result updates the original tool in place. It does not
         // introduce a new block between two chunks of the current reply.
-        if let Some(session) = self.state.session_mut(session_id) {
+        if let Some(session) = self.server.state.session_mut(session_id) {
             let turn_id = session.active_turn_id();
             for (block_index, block) in session.transcript_blocks.iter_mut().enumerate().rev() {
                 if block.turn_id != turn_id {
@@ -188,10 +194,10 @@ impl Launcher {
                         activity.reasoning = item.reasoning;
                     }
                     session.updated_at = unix_time();
-                    if replaces_changes && self.state.selected_session == Some(session_id) {
+                    if replaces_changes && self.server.state.selected_session == Some(session_id) {
                         self.refresh_activity_diff(activity_id, block_index, cx);
                     }
-                    if refresh_output && self.state.selected_session == Some(session_id) {
+                    if refresh_output && self.server.state.selected_session == Some(session_id) {
                         self.refresh_tool_output(activity_id, block_index, cx);
                     }
                     return;
@@ -204,7 +210,7 @@ impl Launcher {
         if previous_phase == Some(StreamPhase::Reasoning) {
             self.complete_reasoning_activity(session_id);
         }
-        if let Some(session) = self.state.session_mut(session_id) {
+        if let Some(session) = self.server.state.session_mut(session_id) {
             let continuing_work = matches!(
                 previous_phase,
                 Some(StreamPhase::Reasoning | StreamPhase::Activity)
@@ -216,7 +222,7 @@ impl Launcher {
     }
 
     pub(super) fn complete_turn_blocks(&mut self, session_id: Uuid) {
-        if let Some(session) = self.state.session_mut(session_id) {
+        if let Some(session) = self.server.state.session_mut(session_id) {
             for block in &mut session.transcript_blocks {
                 for activity in &mut block.activities {
                     activity.complete = true;
@@ -226,7 +232,8 @@ impl Launcher {
     }
 
     pub(super) fn turn_has_assistant_message(&self, session_id: Uuid) -> bool {
-        self.state
+        self.server
+            .state
             .sessions
             .iter()
             .find(|session| session.id == session_id)
@@ -243,7 +250,8 @@ impl Launcher {
     /// Whether the running turn was prompted — a provider-started wake has no
     /// user message of its own.
     pub(super) fn active_turn_has_user_message(&self, session_id: Uuid) -> bool {
-        self.state
+        self.server
+            .state
             .sessions
             .iter()
             .find(|session| session.id == session_id)
@@ -261,11 +269,16 @@ impl Launcher {
         // any provider. While preparation is still running, a reused runtime
         // could only be draining leftovers of a settled turn — output landing
         // in the new turn then would attribute stale text to it.
-        if self.submission_preparations.contains_key(&session_id) {
+        if self
+            .server
+            .submission_preparations
+            .contains_key(&session_id)
+        {
             return false;
         }
         // The concrete event marks its own edit if a save is needed.
-        self.state
+        self.server
+            .state
             .sessions
             .iter_mut()
             .find(|s| s.id == session_id)
@@ -293,6 +306,7 @@ impl Launcher {
                 // Hydration can overtake buffered background output. Its
                 // acknowledgement must never rewind the transcript cursor.
                 if let Some(session) = self
+                    .server
                     .state
                     .session_for_projection(session_id, runtime.driver.authoritative_stream())
                     && session.runtime_event_cursor.is_none_or(|old| {
@@ -305,7 +319,7 @@ impl Launcher {
                 }
             }
             DriverEvent::ProviderInstanceBound(instance) => {
-                if let Some(session) = self.state.session_for_projection(session_id, true) {
+                if let Some(session) = self.server.state.session_for_projection(session_id, true) {
                     session.provider_instance_id = Some(instance);
                 }
             }
@@ -315,7 +329,7 @@ impl Launcher {
                 if !runtime.driver.daemon_runtime() {
                     runtime.driver.refresh_background_work();
                 }
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     if let Some(ProviderResumeCursor::Claude {
                         resume_at: Some(message_id),
                         ..
@@ -330,18 +344,19 @@ impl Launcher {
                 }
             }
             DriverEvent::AgentPresetSelected(agent_preset) => {
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     session.agent_preset = agent_preset;
                 }
             }
             DriverEvent::AutoTitleUpdated(title) => {
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     session.set_auto_title(title);
                 }
             }
             DriverEvent::AvailableCommands(names) => {
-                let first_report = self.available_commands_received.insert(session_id);
+                let first_report = self.server.available_commands_received.insert(session_id);
                 if let Some(session) = self
+                    .server
                     .state
                     .session_mut(session_id)
                     .filter(|session| first_report || session.available_commands != names)
@@ -353,7 +368,7 @@ impl Launcher {
                     // The drain has no `Context`; the frame loop rebuilds the
                     // drawn index when it sees this. Only mark stale if the
                     // active session or composer provider could be affected.
-                    if self.state.selected_session == Some(session_id)
+                    if self.server.state.selected_session == Some(session_id)
                         || provider == self.active_composer_provider()
                     {
                         self.composer_sources_stale = true;
@@ -371,7 +386,7 @@ impl Launcher {
                 // is news; a mirrored turn is marked for the next save so the
                 // projection this client persists carries the prompt whose
                 // reply it is about to stream.
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     if session.adopt_submitted_prompt(&message, turn_id, message_id) {
                         if let Some(context) = context
                             && let Some(user) =
@@ -400,7 +415,7 @@ impl Launcher {
             }
             DriverEvent::TurnStarted => {
                 runtime.last_driver_error = None;
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     if session.active_turn_id().is_some() {
                         // Covers submissions and the optimistic pursuit turn
                         // a `/goal` began: the provider's start confirms it.
@@ -425,7 +440,7 @@ impl Launcher {
                         session.begin_provider_turn();
                         session.mark_active_turn_provider_started();
                         session.status = SessionStatus::Working;
-                        self.state.mark_session_dirty(session_id);
+                        self.server.state.mark_session_dirty(session_id);
                     }
                 }
             }
@@ -436,6 +451,7 @@ impl Launcher {
                 // shows the wait instead of a finish. A prompted turn announces
                 // the wait once; a wake that parks again stays quiet.
                 if self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -447,12 +463,13 @@ impl Launcher {
                 }
                 self.settle_foreground_work(session_id, BackgroundWorkStatus::Completed);
                 let previous_kinds = self.snapshot_selected_transcript_rows(session_id);
-                let announce = cx.active_window().is_none()
+                let announce = !self.window_active(cx)
                     && !runtime.park_announced
                     && self.active_turn_has_user_message(session_id);
                 let task_notification = announce
                     .then(|| {
-                        self.state
+                        self.server
+                            .state
                             .sessions
                             .iter()
                             .find(|session| session.id == session_id)
@@ -469,7 +486,7 @@ impl Launcher {
                 self.complete_turn_blocks(session_id);
                 runtime.stream_phase = None;
                 runtime.park_announced = true;
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     session.status = SessionStatus::Background;
                     session.updated_at = unix_time();
                 }
@@ -478,7 +495,11 @@ impl Launcher {
                 }
                 if let Some(title) = task_notification {
                     crate::platform::show_task_notification(
-                        &task_notification_tag(session_id),
+                        &registry::SessionKey {
+                            server: self.server.key(),
+                            session_id,
+                        }
+                        .notification_tag(),
                         &title,
                         &tr!("session.turn_waiting_background"),
                         cx,
@@ -518,7 +539,7 @@ impl Launcher {
             } => {
                 if self.accepts_turn_output(session_id) {
                     let refresh_branch = should_refresh_branch_after_activity(kind, complete)
-                        && self.state.selected_session == Some(session_id);
+                        && self.server.state.selected_session == Some(session_id);
                     let item = ActivityItem::new(id, kind, title, detail, complete);
                     self.observe_foreground_command_activity(session_id, &item);
                     self.update_activity(session_id, runtime, item, cx);
@@ -531,7 +552,7 @@ impl Launcher {
                 if self.accepts_turn_output(session_id) {
                     let refresh_branch =
                         should_refresh_branch_after_activity(item.kind, item.complete)
-                            && self.state.selected_session == Some(session_id);
+                            && self.server.state.selected_session == Some(session_id);
                     self.observe_foreground_command_activity(session_id, &item);
                     self.update_activity(session_id, runtime, item, cx);
                     if refresh_branch {
@@ -560,7 +581,7 @@ impl Launcher {
                         detail,
                         options,
                     });
-                    if let Some(session) = self.state.session_mut(session_id) {
+                    if let Some(session) = self.server.state.session_mut(session_id) {
                         session.status = SessionStatus::Waiting;
                     }
                 }
@@ -571,11 +592,11 @@ impl Launcher {
             } => {
                 if self.accepts_turn_output(session_id) && !questions.is_empty() {
                     runtime.pending_user_input = Some(PendingUserInput::new(request_id, questions));
-                    if self.state.selected_session == Some(session_id) {
+                    if self.server.state.selected_session == Some(session_id) {
                         self.user_input_answer
                             .update(cx, |input, cx| input.clear(cx));
                     }
-                    if let Some(session) = self.state.session_mut(session_id) {
+                    if let Some(session) = self.server.state.session_mut(session_id) {
                         session.status = SessionStatus::Waiting;
                     }
                 }
@@ -589,7 +610,7 @@ impl Launcher {
                 requested,
                 effective,
             } => {
-                if self.state.selected_session == Some(session_id) {
+                if self.server.state.selected_session == Some(session_id) {
                     self.show_warning_toast(tr!(
                         "mode.adjusted",
                         requested = requested.label(),
@@ -616,7 +637,7 @@ impl Launcher {
                 runtime.controls_changed_at = Instant::now();
                 if runtime.pending_permission.is_none()
                     && runtime.pending_user_input.is_none()
-                    && let Some(session) = self.state.session_mut(session_id)
+                    && let Some(session) = self.server.state.session_mut(session_id)
                     && session.status == SessionStatus::Waiting
                 {
                     session.status = SessionStatus::Working;
@@ -625,7 +646,7 @@ impl Launcher {
             DriverEvent::SteerReceipt(receipt) => {
                 use launcher_protocol::model::SteerOutcome;
                 if receipt.outcome == SteerOutcome::Pending {
-                    if let Some(session) = self.state.session_mut(session_id) {
+                    if let Some(session) = self.server.state.session_mut(session_id) {
                         session.apply_steer_receipt(&receipt);
                     }
                     return true;
@@ -633,7 +654,7 @@ impl Launcher {
                 if matches!(
                     receipt.outcome,
                     SteerOutcome::Accepted | SteerOutcome::Unconfirmed
-                ) && self.state.sessions.iter().any(|s| {
+                ) && self.server.state.sessions.iter().any(|s| {
                     s.id == session_id
                         && s.active_turn_id() == Some(receipt.turn_id)
                         && !s.messages.iter().any(|m| m.id == receipt.submission.id)
@@ -647,7 +668,7 @@ impl Launcher {
                     .iter()
                     .position(|s| s.queued_message_id == Some(receipt.submission.id))
                     .and_then(|i| runtime.pending_steers.remove(i));
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     session.apply_steer_receipt(&receipt);
                     if allow_queue_drain
                         && receipt.outcome == SteerOutcome::Queued
@@ -656,11 +677,11 @@ impl Launcher {
                             t.id == receipt.turn_id && t.status == TurnStatus::Completed
                         })
                     {
-                        self.pending_queue_drains.push(session_id);
+                        self.server.pending_queue_drains.push(session_id);
                     }
                 }
                 if mine.is_some()
-                    && self.state.selected_session == Some(session_id)
+                    && self.server.state.selected_session == Some(session_id)
                     && let Some(reason) = &receipt.reason
                 {
                     if receipt.outcome == SteerOutcome::Unconfirmed {
@@ -696,7 +717,7 @@ impl Launcher {
                 // The provider folded the message into the live turn. Append
                 // it to the same turn so the transcript mirrors the provider
                 // conversation (no new turn boundary).
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     accept_legacy_steer(session, submission);
                 }
             }
@@ -709,6 +730,7 @@ impl Launcher {
                     return true;
                 };
                 let (busy, settled_cleanly) = self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -723,7 +745,7 @@ impl Launcher {
                     .unwrap_or((false, false));
                 if busy {
                     self.enqueue_follow_up_submission(session_id, submission, cx);
-                    if self.state.selected_session == Some(session_id) {
+                    if self.server.state.selected_session == Some(session_id) {
                         self.show_toast(tr!(
                             "session.steer_rejected",
                             error = compact_driver_error(&reason)
@@ -737,13 +759,13 @@ impl Launcher {
                     // events are handled — an inline submit would spawn a
                     // second driver process only to have it clobbered when the
                     // drain re-inserts the detached runtime.
-                    if let Some(session) = self.state.session_mut(session_id) {
+                    if let Some(session) = self.server.state.session_mut(session_id) {
                         session
                             .queued_messages
                             .insert(0, submission.into_queued_message());
                     }
                     if allow_queue_drain {
-                        self.pending_queue_drains.push(session_id);
+                        self.server.pending_queue_drains.push(session_id);
                     }
                 } else {
                     // The user stopped the turn (or the provider died) before
@@ -754,6 +776,7 @@ impl Launcher {
             }
             DriverEvent::PlanUsageUpdated(usage) => {
                 if let Some(provider) = self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -761,12 +784,14 @@ impl Launcher {
                     .map(|session| session.provider)
                     && self.provider_enabled(provider)
                 {
-                    self.plan_usage.insert(provider, usage);
-                    self.plan_usage_received_at
+                    self.server.plan_usage.insert(provider, usage);
+                    self.server
+                        .plan_usage_received_at
                         .insert(provider, unix_time() as i64);
-                    self.plan_usage_error.remove(&provider);
-                    self.plan_usage_unconfigured.remove(&provider);
-                    self.plan_usage_checked_at
+                    self.server.plan_usage_error.remove(&provider);
+                    self.server.plan_usage_unconfigured.remove(&provider);
+                    self.server
+                        .plan_usage_checked_at
                         .insert(provider, std::time::SystemTime::now());
                 }
             }
@@ -774,11 +799,13 @@ impl Launcher {
                 // Conversation meta like usage: it applies regardless of turn
                 // state, and `None` means the provider cleared the goal.
                 if goal.is_some() {
-                    self.goal_observed_at.insert(session_id, Instant::now());
+                    self.server
+                        .goal_observed_at
+                        .insert(session_id, Instant::now());
                 } else {
-                    self.goal_observed_at.remove(&session_id);
+                    self.server.goal_observed_at.remove(&session_id);
                 }
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     if let Some(goal) = &goal
                         && session.messages.is_empty()
                     {
@@ -788,7 +815,7 @@ impl Launcher {
                     }
                     if session.thread_goal != goal {
                         session.thread_goal = goal;
-                        self.state.mark_session_dirty(session_id);
+                        self.server.state.mark_session_dirty(session_id);
                     }
                 }
             }
@@ -797,7 +824,7 @@ impl Launcher {
                 context_window,
             } => {
                 // Conversation usage still applies while a cancelled turn drains.
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     let usage = session.context_usage.get_or_insert(ContextUsage::default());
                     if let Some(tokens) = context_tokens {
                         usage.tokens = tokens;
@@ -805,7 +832,7 @@ impl Launcher {
                     if let Some(window) = context_window {
                         usage.window = Some(window);
                     }
-                    self.state.mark_session_dirty(session_id);
+                    self.server.state.mark_session_dirty(session_id);
                 }
             }
             DriverEvent::TurnInterrupted => {
@@ -813,7 +840,7 @@ impl Launcher {
                 self.finish_streaming_assistant(session_id);
                 self.complete_turn_blocks(session_id);
                 self.settle_foreground_work(session_id, BackgroundWorkStatus::Stopped);
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     session.status = SessionStatus::Idle;
                 }
                 self.finish_active_turn(session_id, TurnStatus::Interrupted);
@@ -823,7 +850,7 @@ impl Launcher {
                 runtime.pending_permission = None;
                 runtime.pending_user_input = None;
                 runtime.computer_use_previews.clear();
-                if self.state.selected_session == Some(session_id) {
+                if self.server.state.selected_session == Some(session_id) {
                     self.workspace_queries_stale = true;
                 }
                 if let Some(previous_kinds) = previous_kinds.as_deref() {
@@ -846,6 +873,7 @@ impl Launcher {
                 // that provider's plan meter to refresh once its backoff
                 // allows.
                 if let Some(provider) = self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -853,9 +881,10 @@ impl Launcher {
                     .map(|session| session.provider)
                     && self.provider_enabled(provider)
                 {
-                    self.plan_usage_stale.insert(provider);
+                    self.server.plan_usage_stale.insert(provider);
                 }
                 if self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -865,8 +894,9 @@ impl Launcher {
                 {
                     return true;
                 }
-                let task_notification = cx.active_window().is_none().then(|| {
-                    self.state
+                let task_notification = (!self.window_active(cx)).then(|| {
+                    self.server
+                        .state
                         .sessions
                         .iter()
                         .find(|session| session.id == session_id)
@@ -889,7 +919,7 @@ impl Launcher {
                 runtime.stream_phase = None;
                 runtime.park_announced = false;
                 let needs_fallback = !self.turn_has_assistant_message(session_id);
-                if let Some(session) = self.state.session_mut(session_id) {
+                if let Some(session) = self.server.state.session_mut(session_id) {
                     session.status = if success {
                         SessionStatus::Idle
                     } else {
@@ -910,7 +940,7 @@ impl Launcher {
                 }
                 if !runtime.driver.daemon_runtime() {
                     if success {
-                        self.mark_session_unread_if_unseen(session_id);
+                        self.mark_session_unread_if_unseen(session_id, cx);
                     } else {
                         self.clear_session_unread(session_id);
                     }
@@ -942,7 +972,7 @@ impl Launcher {
                 // The agent may have edited files or switched branches, so the
                 // cached view of the workspace is no longer trustworthy. This
                 // handler has no `Context`, so the drain loop acts on the flag.
-                if self.state.selected_session == Some(session_id) {
+                if self.server.state.selected_session == Some(session_id) {
                     self.workspace_queries_stale = true;
                 }
                 runtime.computer_use_previews.clear();
@@ -952,14 +982,18 @@ impl Launcher {
                 if allow_queue_drain && success {
                     // Start the next queued follow-up once the runtime has
                     // been re-inserted so the same process is reused.
-                    self.pending_queue_drains.push(session_id);
+                    self.server.pending_queue_drains.push(session_id);
                 }
                 if let Some(previous_kinds) = previous_kinds.as_deref() {
                     self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
                 }
                 if let Some(Some((title, body))) = task_notification {
                     crate::platform::show_task_notification(
-                        &task_notification_tag(session_id),
+                        &registry::SessionKey {
+                            server: self.server.key(),
+                            session_id,
+                        }
+                        .notification_tag(),
                         &title,
                         &body,
                         cx,
@@ -970,6 +1004,7 @@ impl Launcher {
                 let mut event =
                     Diagnostic::scoped("desktop.driver_error", session_id, runtime.runtime_id);
                 event.turn = self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -979,7 +1014,7 @@ impl Launcher {
                 event.error();
                 let error = compact_driver_error(&error);
                 runtime.last_driver_error = Some(error.clone());
-                if self.state.selected_session == Some(session_id) {
+                if self.server.state.selected_session == Some(session_id) {
                     self.show_toast(error.clone());
                 }
                 // An optimistic pursuit turn has no submission to fail with.
@@ -988,6 +1023,7 @@ impl Launcher {
                 // the turn.
                 self.unwind_unconfirmed_pursuit_turn(session_id);
                 let has_active_turn = self
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -997,12 +1033,13 @@ impl Launcher {
                 let should_append = has_active_turn
                     && !self.turn_has_assistant_message(session_id)
                     && self
+                        .server
                         .state
                         .sessions
                         .iter()
                         .find(|session| session.id == session_id)
                         .is_some_and(|session| session.status != SessionStatus::Working);
-                if let Some(session) = self.state.session_mut(session_id)
+                if let Some(session) = self.server.state.session_mut(session_id)
                     && has_active_turn
                 {
                     if session.status != SessionStatus::Working {
@@ -1030,7 +1067,8 @@ impl Launcher {
                     .last_driver_error
                     .take()
                     .unwrap_or_else(|| tr!("session.codex_exited_before_response"));
-                let should_finish_turn = if let Some(session) = self.state.session_mut(session_id)
+                let should_finish_turn = if let Some(session) =
+                    self.server.state.session_mut(session_id)
                     && session.status.is_busy()
                 {
                     session.status = SessionStatus::Failed;
@@ -1053,7 +1091,7 @@ impl Launcher {
                     );
                     event.turn = Some(turn);
                     event.error();
-                    if self.state.selected_session == Some(session_id) {
+                    if self.server.state.selected_session == Some(session_id) {
                         self.workspace_queries_stale = true;
                     }
                 }
@@ -1116,14 +1154,19 @@ impl Launcher {
             preview.decode_task = Some(cx.spawn(async move |this, cx| {
                 let image = decode.await;
                 let _ = this.update(cx, |this, cx| {
-                    let Some(preview) = this.runtimes.get_mut(&session_id).and_then(|runtime| {
-                        runtime.computer_use_previews.iter_mut().find(|preview| {
-                            preview
-                                .target
-                                .as_ref()
-                                .is_some_and(|target| target.window_id == window_id)
-                        })
-                    }) else {
+                    let Some(preview) =
+                        this.server
+                            .runtimes
+                            .get_mut(&session_id)
+                            .and_then(|runtime| {
+                                runtime.computer_use_previews.iter_mut().find(|preview| {
+                                    preview
+                                        .target
+                                        .as_ref()
+                                        .is_some_and(|target| target.window_id == window_id)
+                                })
+                            })
+                    else {
                         return;
                     };
                     let image = image.map(|(source_id, image)| {

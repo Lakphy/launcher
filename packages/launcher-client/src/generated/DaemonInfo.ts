@@ -5,4 +5,8 @@ import type { InstallationKind } from "./InstallationKind";
  * Public, authenticated metadata. This projection deliberately excludes login tickets.
  * Older v9 servers report a library version in `daemon_version`, not a release.
  */
-export type DaemonInfo = { instanceId?: string, protocolVersion: number, daemonVersion: string, releaseVersion: string | null, buildId: string | null, epoch: string | null, installationKind: InstallationKind | null, capabilities: Array<string>, };
+export type DaemonInfo = { instanceId?: string,
+/**
+ * Identity of the task database, independent of the managed instance and worker epoch.
+ */
+storeId?: string, protocolVersion: number, daemonVersion: string, releaseVersion: string | null, buildId: string | null, epoch: string | null, installationKind: InstallationKind | null, capabilities: Array<string>, };

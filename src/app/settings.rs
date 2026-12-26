@@ -183,7 +183,7 @@ impl Launcher {
             );
         }
 
-        let checking = self.provider_detection_remaining > 0;
+        let checking = self.server.provider_detection_remaining > 0;
         let refresh_icon: AnyElement = if checking {
             spinner(tokens::size::ICON_XS, theme.text_tertiary).into_any_element()
         } else {
@@ -247,7 +247,7 @@ impl Launcher {
                 .is_some_and(|probe| probe.installed);
             if !installed {
                 uninstalled_providers.push(kind);
-            } else if self.state.disabled_providers.contains(&kind) {
+            } else if self.server.state.disabled_providers.contains(&kind) {
                 disabled_providers.push(kind);
             } else {
                 enabled_providers.push(kind);
@@ -541,12 +541,12 @@ impl Launcher {
                     .child(toggle_switch(
                         "render-math-toggle",
                         tr!("settings.render_math"),
-                        self.state.render_math,
+                        self.device.read().render_math,
                         false,
                         theme,
                         cx,
                         {
-                            let enabled = self.state.render_math;
+                            let enabled = self.device.read().render_math;
                             move |this, _, cx| this.set_render_math(!enabled, cx)
                         },
                     )),
@@ -615,7 +615,7 @@ impl Launcher {
 
     fn render_daemon_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        if self.daemon.is_remote() {
+        if self.server.daemon.is_remote() {
             return div()
                 .mt(px(15.0))
                 .w_full()
@@ -644,12 +644,12 @@ impl Launcher {
                 .into_any_element();
         }
 
-        let enabled = self.state.daemon_exposure.enabled;
+        let enabled = self.device.read().daemon_exposure.enabled;
         let pending = self.daemon_reconfigure_pending;
         let fields_dirty = self.daemon_exposure_fields_dirty(cx);
-        let port = self.state.daemon_exposure.port;
+        let port = self.device.read().daemon_exposure.port;
         let websocket_url = format!("ws://{}:{port}", self.daemon_hostname);
-        let token = self.state.daemon_exposure.token.clone();
+        let token = self.device.read().daemon_exposure.token.clone();
 
         let exposure_toggle = toggle_switch(
             "daemon-exposure-toggle",
@@ -1070,9 +1070,9 @@ impl Launcher {
 
     fn render_web_ui_settings(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = Theme::current(cx);
-        let enabled = self.state.daemon_exposure.web_ui_enabled;
+        let enabled = self.device.read().daemon_exposure.web_ui_enabled;
         let pending = self.daemon_reconfigure_pending;
-        let port = self.state.daemon_exposure.port;
+        let port = self.device.read().daemon_exposure.port;
         let network_url = format!("http://{}:{port}/", self.daemon_hostname);
         let local_url = format!("http://localhost:{port}/");
         let change_password =
@@ -1208,7 +1208,7 @@ impl Launcher {
     }
 
     pub(super) fn configure_web_ui(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut settings = self.state.daemon_exposure.clone();
+        let mut settings = self.device.read().daemon_exposure.clone();
         if !settings.enabled || self.daemon_reconfigure_pending {
             return;
         }
@@ -1242,7 +1242,7 @@ impl Launcher {
             return Err(tr!("daemon.invalid_port"));
         }
         let origins = self.daemon_origins_input.read(cx).content().to_owned();
-        let mut settings = self.state.daemon_exposure.clone();
+        let mut settings = self.device.read().daemon_exposure.clone();
         settings.port = port;
         settings
             .with_allowed_origins_text(&origins)
@@ -1253,8 +1253,9 @@ impl Launcher {
     fn daemon_exposure_fields_dirty(&self, cx: &App) -> bool {
         self.daemon_exposure_from_fields(cx)
             .map(|settings| {
-                settings.port != self.state.daemon_exposure.port
-                    || settings.allowed_origins != self.state.daemon_exposure.allowed_origins
+                settings.port != self.device.read().daemon_exposure.port
+                    || settings.allowed_origins
+                        != self.device.read().daemon_exposure.allowed_origins
             })
             .unwrap_or(true)
     }
@@ -1275,7 +1276,7 @@ impl Launcher {
                 }
             }
         } else {
-            let mut settings = self.state.daemon_exposure.clone();
+            let mut settings = self.device.read().daemon_exposure.clone();
             settings.enabled = false;
             settings.web_ui_enabled = false;
             settings
@@ -1322,15 +1323,16 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if self.daemon_reconfigure_pending
-            || (password.is_none() && settings == self.state.daemon_exposure)
+            || (password.is_none() && settings == self.device.read().daemon_exposure)
         {
             return;
         }
-        if self.daemon.is_remote() {
+        if self.server.daemon.is_remote() {
             self.show_warning_toast(tr!("daemon.external_description"));
             return;
         }
         if self
+            .server
             .state
             .sessions
             .iter()
@@ -1340,20 +1342,20 @@ impl Launcher {
             return;
         }
 
-        let needs_restart = self.state.daemon_exposure.enabled || settings.enabled;
+        let needs_restart = self.device.read().daemon_exposure.enabled || settings.enabled;
         if !needs_restart {
-            self.state.daemon_exposure = settings;
-            self.save();
+            self.device.edit().daemon_exposure = settings;
+            self.save_device_preferences();
             cx.notify();
             return;
         }
 
-        if self.has_unsynced_work() || !self.promptless_runtime_starts.is_empty() {
+        if self.has_unsynced_work() || !self.server.promptless_runtime_starts.is_empty() {
             self.show_warning_toast(tr!("daemon.service_busy"));
             return;
         }
         self.daemon_reconfigure_pending = true;
-        let daemon = self.daemon.clone();
+        let daemon = self.server.daemon.clone();
         let restart = cx.background_executor().spawn(async move {
             if let Some(password) = password {
                 settings.web_password = Some(
@@ -1370,15 +1372,15 @@ impl Launcher {
                     Ok(applied) => {
                         this.daemon_web_password_input
                             .update(cx, |input, cx| input.clear(cx));
-                        this.state.daemon_exposure = applied.clone();
-                        this.runtimes.clear();
+                        this.device.edit().daemon_exposure = applied.clone();
+                        this.server.runtimes.clear();
                         this.daemon_port_input.update(cx, |input, cx| {
                             input.set_content(applied.port.to_string(), cx)
                         });
                         this.daemon_origins_input.update(cx, |input, cx| {
                             input.set_content(applied.allowed_origins_text(), cx)
                         });
-                        this.save();
+                        this.save_device_preferences();
                         this.show_success_toast(tr!("daemon.settings_applied"));
                     }
                     Err(error) => {
@@ -1400,7 +1402,7 @@ impl Launcher {
         let theme_selector = choice_menu(
             trigger("theme-selector"),
             tr!("settings.theme"),
-            self.state.theme,
+            self.device.read().theme,
             &ThemePreference::ALL,
             ThemePreference::label,
             cx,
@@ -1409,7 +1411,7 @@ impl Launcher {
         let ui_font_size_selector = choice_menu(
             trigger("ui-font-size-selector"),
             tr!("settings.ui_font_size"),
-            self.state.ui_font_size,
+            self.device.read().ui_font_size,
             &FONT_SIZES,
             font_size_label,
             cx,
@@ -1418,7 +1420,7 @@ impl Launcher {
         let code_font_size_selector = choice_menu(
             trigger("code-font-size-selector"),
             tr!("settings.code_font_size"),
-            self.state.code_font_size,
+            self.device.read().code_font_size,
             &FONT_SIZES,
             font_size_label,
             cx,
@@ -1427,7 +1429,7 @@ impl Launcher {
         let language_selector = choice_menu(
             trigger("language-selector"),
             tr!("language.title"),
-            self.state.language,
+            self.device.read().language,
             &crate::i18n::AppLanguage::ALL,
             crate::i18n::AppLanguage::label,
             cx,
@@ -1575,39 +1577,39 @@ impl Launcher {
     }
 
     fn set_render_math(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.state.render_math == enabled {
+        if self.device.read().render_math == enabled {
             return;
         }
-        self.state.render_math = enabled;
+        self.device.edit().render_math = enabled;
         self.remeasure_font_sized_surfaces();
-        self.save();
+        self.save_device_preferences();
         cx.notify();
     }
 
     fn set_ui_font_size(&mut self, size: f32, window: &mut Window, cx: &mut Context<Self>) {
         let size = launcher_client::persistence::sanitized_ui_font_size(size);
-        if self.state.ui_font_size == size {
+        if self.device.read().ui_font_size == size {
             return;
         }
-        self.state.ui_font_size = size;
+        self.device.edit().ui_font_size = size;
         // Chrome is authored in `sp` rems; the rem size is the setting.
         window.set_rem_size(px(size));
-        crate::theme::sync_gpui_component_font_sizes(size, self.state.code_font_size, cx);
+        crate::theme::sync_gpui_component_font_sizes(size, self.device.read().code_font_size, cx);
         self.remeasure_font_sized_surfaces();
-        self.save();
+        self.save_device_preferences();
         window.refresh();
         cx.notify();
     }
 
     fn set_code_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         let size = launcher_client::persistence::sanitized_code_font_size(size);
-        if self.state.code_font_size == size {
+        if self.device.read().code_font_size == size {
             return;
         }
-        self.state.code_font_size = size;
-        crate::theme::sync_gpui_component_font_sizes(self.state.ui_font_size, size, cx);
+        self.device.edit().code_font_size = size;
+        crate::theme::sync_gpui_component_font_sizes(self.device.read().ui_font_size, size, cx);
         self.remeasure_font_sized_surfaces();
-        self.save();
+        self.save_device_preferences();
         cx.notify();
     }
 
@@ -1640,6 +1642,7 @@ impl Launcher {
             .trim()
             .to_owned();
         let current = self
+            .server
             .state
             .provider_binary_overrides
             .get(&provider)
@@ -1649,9 +1652,15 @@ impl Launcher {
             return;
         }
         if text.is_empty() {
-            self.state.provider_binary_overrides.remove(&provider);
+            self.server
+                .state
+                .provider_binary_overrides
+                .remove(&provider);
         } else {
-            self.state.provider_binary_overrides.insert(provider, text);
+            self.server
+                .state
+                .provider_binary_overrides
+                .insert(provider, text);
         }
         self.save_with_daemon_settings();
         self.refresh_provider_detection(Some(provider));
@@ -1669,11 +1678,12 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if enabled {
-            self.state
+            self.server
+                .state
                 .disabled_providers
                 .retain(|kind| *kind != provider);
-        } else if !self.state.disabled_providers.contains(&provider) {
-            self.state.disabled_providers.push(provider);
+        } else if !self.server.state.disabled_providers.contains(&provider) {
+            self.server.state.disabled_providers.push(provider);
         }
         if !enabled
             && let Some(fallback) = ProviderKind::ALL
@@ -1684,14 +1694,15 @@ impl Launcher {
             // default and any unstarted drafts off the switched-off provider.
             // The remembered model belongs to the old provider, so it resets
             // with it.
-            if self.state.last_provider == provider {
-                self.state.last_provider = fallback;
-                self.state.last_model = None;
-                self.state.last_reasoning_effort = None;
-                self.state.last_service_tier = None;
-                self.state.last_context_window = None;
+            if self.server.state.last_provider == provider {
+                self.server.state.last_provider = fallback;
+                self.server.state.last_model = None;
+                self.server.state.last_reasoning_effort = None;
+                self.server.state.last_service_tier = None;
+                self.server.state.last_context_window = None;
             }
             let draft_ids = self
+                .server
                 .state
                 .sessions
                 .iter()
@@ -1699,7 +1710,7 @@ impl Launcher {
                 .map(|session| session.id)
                 .collect::<Vec<_>>();
             for id in draft_ids {
-                if let Some(session) = self.state.session_mut(id) {
+                if let Some(session) = self.server.state.session_mut(id) {
                     session.provider = fallback;
                     session.model = None;
                     session.reasoning_effort = None;
@@ -1715,17 +1726,18 @@ impl Launcher {
 
     fn render_computer_use_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let enabled = self.state.computer_use_enabled;
-        let permissions = self.computer_permissions.clone();
-        let pending = self.computer_permission_request_pending;
-        let available = !self.computer_peer.is_disconnected()
+        let enabled = self.server.state.computer_use_enabled;
+        let permissions = self.server.computer_permissions.clone();
+        let pending = self.server.computer_permission_request_pending;
+        let available = !self.server.computer_peer.is_disconnected()
             && self
+                .server
                 .computer_peer
                 .daemon_info()
                 .capabilities
                 .iter()
                 .any(|cap| cap == "computerUseDev");
-        let authorized = available && self.computer_peer.computer_authorized();
+        let authorized = available && self.server.computer_peer.computer_authorized();
         let can_manage = authorized && permissions.can_manage == Some(true);
         let host_os = permissions.host_os.as_deref().filter(|_| authorized);
         let helper_name = permissions
@@ -1733,7 +1745,7 @@ impl Launcher {
             .as_deref()
             .unwrap_or("Launcher Computer Use");
         let mut allowed_apps = div().flex().flex_col().gap(px(1.0));
-        if self.state.computer_use_allowed_apps.is_empty() {
+        if self.server.state.computer_use_allowed_apps.is_empty() {
             allowed_apps = allowed_apps.child(
                 div()
                     .py(px(12.0))
@@ -1742,9 +1754,15 @@ impl Launcher {
                     .child(tr!("computer_use.no_always_allowed_apps")),
             );
         } else {
-            for (index, grant) in self.state.computer_use_allowed_apps.iter().enumerate() {
+            for (index, grant) in self
+                .server
+                .state
+                .computer_use_allowed_apps
+                .iter()
+                .enumerate()
+            {
                 let key = grant.key();
-                let is_last = index + 1 == self.state.computer_use_allowed_apps.len();
+                let is_last = index + 1 == self.server.state.computer_use_allowed_apps.len();
                 allowed_apps = allowed_apps.child(
                     div()
                         .py(px(9.0))
@@ -2031,7 +2049,7 @@ impl Launcher {
 
     fn computer_control(&mut self, command: launcher_client::Command, cx: &mut Context<Self>) {
         use launcher_client::{Command, ResponsePayload};
-        let client = self.daemon.client();
+        let client = self.server.daemon.client();
         let origin = client.clone();
         let requested = command.clone();
         cx.spawn(async move |this, cx| {
@@ -2048,7 +2066,7 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, move |this, cx| {
-                if !origin.same_connection(&this.daemon.client()) {
+                if !origin.same_connection(&this.server.daemon.client()) {
                     return;
                 }
                 match result {
@@ -2058,22 +2076,24 @@ impl Launcher {
                     }
                     Ok(ResponsePayload::Ack) => match requested {
                         Command::SetComputerUse { enabled } => {
-                            this.state.computer_use_enabled = enabled;
+                            this.server.state.computer_use_enabled = enabled;
                             if enabled
-                                && this.computer_permissions.host_os.as_deref() == Some("macos")
+                                && this.server.computer_permissions.host_os.as_deref()
+                                    == Some("macos")
                             {
                                 this.request_computer_permissions(true, cx);
                             }
                         }
                         Command::RevokeComputerApp { bundle_id } => {
-                            this.state
+                            this.server
+                                .state
                                 .computer_use_allowed_apps
                                 .retain(|grant| grant.bundle_id != bundle_id);
                         }
                         Command::AuthorizeComputerUse { .. } => {
                             this.request_computer_permissions(false, cx);
                             this.show_success_toast(tr!("computer_use.authorized"));
-                            for (session_id, runtime) in &this.runtimes {
+                            for (session_id, runtime) in &this.server.runtimes {
                                 let _ = origin.notify(
                                     *session_id,
                                     runtime.runtime_id,
@@ -2093,17 +2113,17 @@ impl Launcher {
     }
 
     pub(super) fn request_computer_permissions(&mut self, prompt: bool, cx: &mut Context<Self>) {
-        let daemon = self.computer_peer.clone();
+        let daemon = self.server.computer_peer.clone();
         if !daemon.computer_authorized()
-            || !daemon.same_connection(&self.daemon.client())
-            || (prompt && self.computer_permissions.can_manage != Some(true))
-            || self.computer_permission_request_pending
+            || !daemon.same_connection(&self.server.daemon.client())
+            || (prompt && self.server.computer_permissions.can_manage != Some(true))
+            || self.server.computer_permission_request_pending
         {
             return;
         }
-        self.computer_permission_request_pending = true;
-        let tx = self.computer_permission_tx.clone();
-        let event_wake = self.event_wake_tx.clone();
+        self.server.computer_permission_request_pending = true;
+        let tx = self.server.computer_permission_tx.clone();
+        let event_wake = self.server.event_wake_tx.clone();
         if std::thread::Builder::new()
             .name("launcher-computer-permission-request".into())
             .spawn(move || {
@@ -2124,7 +2144,7 @@ impl Launcher {
             })
             .is_err()
         {
-            self.computer_permission_request_pending = false;
+            self.server.computer_permission_request_pending = false;
             self.show_warning_toast(tr!("computer_use.permission_check_failed"));
         }
         cx.notify();
@@ -2145,12 +2165,12 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.theme == preference {
+        if self.device.read().theme == preference {
             return;
         }
-        self.state.theme = preference;
+        self.device.edit().theme = preference;
         crate::theme::apply_theme_preference(preference, window, cx);
-        self.save();
+        self.save_device_preferences();
         cx.notify();
     }
 
@@ -2160,11 +2180,11 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.language == language {
+        if self.device.read().language == language {
             return;
         }
 
-        self.state.language = language;
+        self.device.edit().language = language;
         crate::i18n::set_language(language);
         gpui_component::set_locale(&*rust_i18n::locale());
         self.composer.update(cx, |input, cx| {
@@ -2203,7 +2223,7 @@ impl Launcher {
         self.terminal_page.for_each_view(|view| {
             view.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
         });
-        for probe in &mut self.probes {
+        for probe in &mut self.server.probes {
             probe.models = crate::model_catalog::fallback_models(probe.provider);
         }
         self.refresh_provider_detection(None);
@@ -2218,7 +2238,7 @@ impl Launcher {
             .and_then(|updater| updater.0.as_ref())
             .is_some();
         crate::set_app_menus(cx, updater_available);
-        self.save();
+        self.save_device_preferences();
         window.refresh();
         cx.notify();
     }

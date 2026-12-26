@@ -1,13 +1,54 @@
 //! One ordered writer per open editor. It also follows dirty editors parked
 //! in another task. A discovered draft is never adopted without a user action.
 use super::*;
-use launcher_client::{DaemonClient, EditorDraft, WorkspaceClient};
+use launcher_client::{DaemonClient, EditorDraft, WorkspaceClient, profiles::ServerKey};
+use server::Connection;
+
+/// Quit checks outlive tab switches and clean editor eviction. Keep receipts
+/// on the asynchronous writes themselves so cancellation releases them too.
+#[derive(Clone, Default)]
+pub(super) struct EditorActivity(Rc<Activity>);
+
+#[derive(Default)]
+struct Activity {
+    generation: Cell<u64>,
+    writes: Cell<usize>,
+}
+
+#[must_use]
+pub(super) struct EditorWrite(Rc<Activity>);
+
+impl EditorActivity {
+    pub(super) fn generation(&self) -> u64 {
+        self.0.generation.get()
+    }
+
+    pub(super) fn changed(&self) {
+        self.0.generation.set(self.generation().wrapping_add(1));
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.0.writes.get() != 0
+    }
+
+    pub(super) fn begin_write(&self) -> EditorWrite {
+        self.0.writes.set(self.0.writes.get() + 1);
+        EditorWrite(self.0.clone())
+    }
+}
+
+impl Drop for EditorWrite {
+    fn drop(&mut self) {
+        self.0.writes.set(self.0.writes.get() - 1);
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct DraftWriter(Rc<RefCell<Writer>>);
 
 struct Writer {
-    client: DaemonClient,
+    source: Connection,
+    activity: EditorActivity,
     root: PathBuf,
     path: PathBuf,
     revision: Option<Uuid>,
@@ -20,17 +61,19 @@ struct Writer {
 
 impl DraftWriter {
     pub(super) fn new(
-        client: DaemonClient,
+        source: Connection,
+        activity: &EditorActivity,
         root: PathBuf,
         path: PathBuf,
         cx: &mut Context<Launcher>,
     ) -> Option<Self> {
-        let workspace = WorkspaceClient::new(client.clone());
+        let workspace = WorkspaceClient::new(source.client.clone());
         if !workspace.supports_editor_drafts() {
             return None;
         }
         let draft = Self(Rc::new(RefCell::new(Writer {
-            client,
+            source,
+            activity: activity.clone(),
             root: root.clone(),
             path: path.clone(),
             revision: None,
@@ -46,8 +89,11 @@ impl DraftWriter {
                 .background_executor()
                 .spawn(async move { workspace.read_editor_draft(&root, &path) })
                 .await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
                 let mut writer = owner.0.borrow_mut();
+                if !this.server.accepts(&writer.source) {
+                    return;
+                }
                 writer.busy = false;
                 match result {
                     Ok(Some(remote)) => {
@@ -74,9 +120,11 @@ impl DraftWriter {
         Some(draft)
     }
 
-    pub(super) fn matches(&self, client: &DaemonClient, root: &Path) -> bool {
+    pub(super) fn matches(&self, source: &Connection, root: &Path) -> bool {
         let writer = self.0.borrow();
-        writer.client.same_connection(client) && writer.root == root
+        writer.source.key() == source.key()
+            && writer.source.client.same_connection(&source.client)
+            && writer.root == root
     }
 
     fn schedule(
@@ -99,8 +147,11 @@ impl DraftWriter {
             cx.background_executor()
                 .timer(Duration::from_millis(650))
                 .await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if let Some(owner) = owner.upgrade() {
+                    if !this.server.accepts(&owner.borrow().source) {
+                        return;
+                    }
                     if let Some(task) = owner.borrow_mut().debounce.take() {
                         task.detach();
                     }
@@ -112,7 +163,12 @@ impl DraftWriter {
 
     fn flush(&self, cx: &mut Context<Launcher>) {
         let mut writer = self.0.borrow_mut();
-        if writer.failed || writer.busy || writer.available.is_some() || writer.debounce.is_some() {
+        if writer.failed
+            || writer.busy
+            || writer.available.is_some()
+            || writer.debounce.is_some()
+            || writer.source.client.is_disconnected()
+        {
             return;
         }
         let Some((version, state)) = writer.pending.take() else {
@@ -124,21 +180,26 @@ impl DraftWriter {
         }
         // Snapshot text only once after the quiet period, never per keypress.
         let content = state.map(|state| state.read(cx).content().to_owned());
-        let workspace = WorkspaceClient::new(writer.client.clone());
+        let workspace = WorkspaceClient::new(writer.source.client.clone());
         let root = writer.root.clone();
         let path = writer.path.clone();
         writer.busy = true;
+        let write = writer.activity.begin_write();
         drop(writer);
         let owner = self.clone();
         cx.spawn(async move |this, cx| {
+            let _write = write;
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     workspace.put_editor_draft(&root, &path, revision, version, content)
                 })
                 .await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
                 let mut writer = owner.0.borrow_mut();
+                if !this.server.accepts(&writer.source) {
+                    return;
+                }
                 writer.busy = false;
                 match result {
                     Ok(draft) => writer.revision = draft.map(|d| d.revision),
@@ -153,28 +214,64 @@ impl DraftWriter {
     }
 }
 
-// A supervised restart preserves the managed instance id. With a legacy
-// daemon there is no stable host identity, only the current worker epoch.
-fn same_file_host(
-    original: (Option<Uuid>, Option<Uuid>),
-    current: (Option<Uuid>, Option<Uuid>),
-) -> bool {
-    match (original.0, current.0) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => original.1.is_some() && original.1 == current.1,
-        _ => false,
+// Only reconnect may transfer dirty text to another socket. A server with
+// a replacement database is a different host even at the same endpoint.
+#[derive(Clone, Copy)]
+struct FileHost {
+    server: ServerKey,
+    store: Option<Uuid>,
+    instance: Option<Uuid>,
+    epoch: Option<Uuid>,
+}
+
+impl FileHost {
+    fn from_connection(source: &Connection) -> Self {
+        let info = source.client.daemon_info();
+        Self {
+            server: source.key(),
+            store: info.store_id,
+            instance: info.instance_id,
+            epoch: info.epoch,
+        }
+    }
+
+    fn can_resume(self, current: Self) -> bool {
+        if self.server != current.server || self.instance != current.instance {
+            return false;
+        }
+        if let Some(store) = self.store {
+            return !store.is_nil() && Some(store) == current.store;
+        }
+        // Legacy managed instances survive a worker restart. A standalone
+        // legacy daemon only proves continuity within an authenticated epoch.
+        self.instance.is_some_and(|id| !id.is_nil())
+            || self
+                .epoch
+                .is_some_and(|epoch| !epoch.is_nil() && Some(epoch) == current.epoch)
+    }
+}
+
+impl Connection {
+    /// This weaker, durable identity is only for an explicit rebind. Normal
+    /// reads and save acknowledgements always require the original socket.
+    pub(super) fn can_resume_editor(&self, previous: &Self) -> bool {
+        !self.client.is_disconnected()
+            && FileHost::from_connection(previous).can_resume(FileHost::from_connection(self))
     }
 }
 
 impl RightPanelFileEditor {
-    pub(super) fn belongs_to(&self, current: &DaemonClient) -> bool {
+    pub(super) fn on_connection(&self, current: &Connection) -> bool {
         self.source.as_ref().is_some_and(|source| {
-            let identity = |client: &DaemonClient| {
-                let info = client.daemon_info();
-                (info.instance_id, info.epoch)
-            };
-            source.same_connection(current) || same_file_host(identity(source), identity(current))
+            source.key() == current.key() && source.client.same_connection(&current.client)
         })
+    }
+
+    pub(super) fn writable(&self, server: &server::ServerContext, root: Option<&Path>) -> bool {
+        self.version.is_some()
+            && !self.host_changed
+            && self.workspace.as_deref() == root
+            && self.on_connection(&server.applied_connection())
     }
 
     pub(super) fn sync_draft(&self, immediate: bool, cx: &mut Context<Launcher>) {
@@ -203,15 +300,26 @@ impl Launcher {
         client: &DaemonClient,
         cx: &mut Context<Self>,
     ) {
+        let connection = self.server.applied_connection();
+        if !connection.client.same_connection(client) {
+            return;
+        }
         let mut reconnect = |editors: &mut HashMap<String, RightPanelFileEditor>| {
             editors.retain(|path, editor| {
                 if !editor.dirty {
                     return false;
                 }
-                if editor.belongs_to(client)
+                // A lost acknowledgement cannot release a queued save against
+                // the new socket, or strand the editor in "saving" forever.
+                editor.saves.disconnect();
+                editor.reading = false;
+                editor.read_epoch = editor.read_epoch.wrapping_add(1);
+                if editor
+                    .source
+                    .as_ref()
+                    .is_some_and(|old| connection.can_resume_editor(old))
                     && let Some(root) = editor.workspace.clone()
                 {
-                    editor.host_changed = false;
                     let editable = editor.version.is_some()
                         && client
                             .daemon_info()
@@ -221,8 +329,15 @@ impl Launcher {
                     editor
                         .state
                         .update(cx, |state, _| state.set_read_only(!editable));
-                    editor.source = Some(client.clone());
-                    editor.draft = DraftWriter::new(client.clone(), root, path.as_str().into(), cx);
+                    editor.host_changed = !editable;
+                    editor.source = Some(connection.clone());
+                    editor.draft = DraftWriter::new(
+                        connection.clone(),
+                        &self.editor_activity,
+                        root,
+                        path.as_str().into(),
+                        cx,
+                    );
                     editor.sync_draft(true, cx);
                 } else {
                     editor.host_changed = true;
@@ -235,16 +350,23 @@ impl Launcher {
             });
         };
         reconnect(&mut self.right_panel_file_editors);
-        for panel in self.right_panel_session_states.values_mut() {
-            reconnect(&mut panel.file_editors);
+        for (session, panel) in &mut self.right_panel_session_states {
+            if session.server == connection.key() {
+                reconnect(&mut panel.file_editors);
+                panel.diff_snapshot = None;
+                panel.diff_selected_file = None;
+                panel.diff_expanded_paths.clear();
+            }
         }
         self.host_picker = None;
         self.host_navigation = self.host_navigation.wrapping_add(1);
         self.host_location = None;
         self.host_source = None;
+        self.reset_file_search_for_session(cx);
+        self.reset_workspace_surfaces(cx);
     }
 
-    fn restore_host_draft(&mut self, path: &str, cx: &mut Context<Self>) {
+    fn restore_host_draft(&mut self, path: &str, revision: Uuid, cx: &mut Context<Self>) {
         let Some(editor) = self.right_panel_file_editors.get_mut(path) else {
             return;
         };
@@ -255,11 +377,13 @@ impl Launcher {
             return;
         };
         let mut writer = draft.0.borrow_mut();
-        if !writer.client.same_connection(&self.daemon.client()) || writer.client.is_disconnected()
-        {
+        if !self.server.accepts(&writer.source) {
             return;
         }
-        let Some(remote) = writer.available.take() else {
+        let Some(remote) = writer
+            .available
+            .take_if(|remote| remote.revision == revision)
+        else {
             return;
         };
         writer.revision = Some(remote.revision);
@@ -272,10 +396,11 @@ impl Launcher {
             // modified by another device after this draft was stored.
             editor.version = Some(remote.base_version);
             editor.dirty = true;
+            self.editor_activity.changed();
             editor
                 .state
                 .update(cx, |input, cx| input.set_content(remote.content, cx));
-            if let Some(session) = self.state.selected_session {
+            if let Some(session) = self.selected_panel_session() {
                 self.host_source = Some((session, path.to_owned()));
             }
         }
@@ -289,14 +414,14 @@ impl Launcher {
         let Some(editor) = self.right_panel_file_editors.get_mut(path) else {
             return;
         };
-        let client = self.daemon.client();
+        let source = self.server.applied_connection();
         if editor.workspace.as_ref() != Some(&root)
-            || !editor.belongs_to(&client)
-            || client.is_disconnected()
+            || !editor.on_connection(&source)
+            || !self.server.accepts(&source)
         {
             return;
         }
-        editor.draft = DraftWriter::new(client, root, path.into(), cx);
+        editor.draft = DraftWriter::new(source, &self.editor_activity, root, path.into(), cx);
         if editor.dirty {
             editor.sync_draft(false, cx);
         }
@@ -322,7 +447,7 @@ impl Launcher {
         let draft = editor.draft.clone()?;
         let writer = draft.0.borrow();
         let name = path.to_owned();
-        if writer.failed || writer.client.is_disconnected() {
+        if writer.failed || writer.source.client.is_disconnected() {
             return Some(
                 bar.child(tr!("files.draft_failed")).child(
                     button(
@@ -357,7 +482,9 @@ impl Launcher {
                         &theme,
                     )
                     .label(tr!("files.draft_restore"))
-                    .on_activation(cx, move |this, _, cx| this.restore_host_draft(&name, cx)),
+                    .on_activation(cx, move |this, _, cx| {
+                        this.restore_host_draft(&name, id, cx)
+                    }),
                 )
                 .child(
                     button(
@@ -386,8 +513,14 @@ impl Launcher {
                             }
                             let _ = this.update(cx, |this, cx| {
                                 let mut writer = draft.0.borrow_mut();
-                                if !writer.client.same_connection(&this.daemon.client())
-                                    || writer.client.is_disconnected()
+                                if !this.server.accepts(&writer.source)
+                                    || this.selected_workspace_path() != Some(writer.root.as_path())
+                                    || writer
+                                        .path
+                                        .to_str()
+                                        .and_then(|path| this.right_panel_file_editors.get(path))
+                                        .and_then(|editor| editor.draft.as_ref())
+                                        .is_none_or(|current| !Rc::ptr_eq(&current.0, &draft.0))
                                 {
                                     return;
                                 }
@@ -399,6 +532,7 @@ impl Launcher {
                                     return;
                                 }
                                 let remote = writer.available.take().unwrap();
+                                this.editor_activity.changed();
                                 writer.revision = Some(id);
                                 writer.debounce = None;
                                 writer.pending.get_or_insert((remote.base_version, None));
@@ -422,22 +556,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_writes_outlive_editors_and_are_isolated_per_window() {
+        let first = EditorActivity::default();
+        let other = EditorActivity::default();
+        let generation = first.generation();
+        let parked = first.clone();
+        let save = first.begin_write();
+        let draft = parked.begin_write();
+        parked.changed();
+        drop(parked);
+        drop(save);
+        assert!(first.pending());
+        assert_ne!(first.generation(), generation);
+        assert!(!other.pending());
+        assert_eq!(other.generation(), generation);
+        drop(draft);
+        assert!(!first.pending());
+    }
+
+    #[test]
     fn matching_paths_and_versions_do_not_identify_a_host_after_reconnect() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let epoch = Uuid::new_v4();
-        let next = Uuid::new_v4();
-        assert!(same_file_host(
-            (Some(a), Some(epoch)),
-            (Some(a), Some(next))
-        ));
-        assert!(!same_file_host(
-            (Some(a), Some(epoch)),
-            (Some(b), Some(epoch))
-        ));
-        assert!(!same_file_host((Some(a), Some(epoch)), (None, Some(epoch))));
-        assert!(same_file_host((None, Some(epoch)), (None, Some(epoch))));
-        assert!(!same_file_host((None, Some(epoch)), (None, Some(next))));
-        assert!(!same_file_host((None, None), (None, None)));
+        let server = ServerKey::new();
+        let original = FileHost {
+            server,
+            store: Some(Uuid::new_v4()),
+            instance: None,
+            epoch: Some(Uuid::new_v4()),
+        };
+        let restarted = FileHost {
+            epoch: Some(Uuid::new_v4()),
+            ..original
+        };
+        assert!(original.can_resume(restarted));
+        assert!(!original.can_resume(FileHost {
+            server: ServerKey::new(),
+            ..original
+        }));
+        assert!(!original.can_resume(FileHost {
+            store: Some(Uuid::new_v4()),
+            ..original
+        }));
+        assert!(!original.can_resume(FileHost {
+            store: None,
+            ..original
+        }));
+        assert!(!original.can_resume(FileHost {
+            instance: Some(Uuid::new_v4()),
+            ..original
+        }));
+        let legacy = FileHost {
+            store: None,
+            ..original
+        };
+        assert!(legacy.can_resume(legacy));
+        assert!(!legacy.can_resume(FileHost {
+            epoch: restarted.epoch,
+            ..legacy
+        }));
+        let managed = FileHost {
+            instance: Some(Uuid::new_v4()),
+            ..legacy
+        };
+        assert!(managed.can_resume(FileHost {
+            epoch: restarted.epoch,
+            ..managed
+        }));
+        assert!(!managed.can_resume(FileHost {
+            instance: Some(Uuid::new_v4()),
+            ..managed
+        }));
+        let unknown = FileHost {
+            epoch: None,
+            ..legacy
+        };
+        assert!(!unknown.can_resume(unknown));
     }
 }

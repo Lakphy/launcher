@@ -2,6 +2,7 @@
 //! text input and rendering. GPUI owns the toolbar, tab and focus lifecycle.
 mod connection;
 mod ghostty;
+mod session;
 mod status;
 
 use std::path::{Path, PathBuf};
@@ -14,17 +15,10 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, IntoElement, Render, Subscription, Window,
     canvas, div, prelude::*, px,
 };
-use launcher_client::DaemonSupervisor;
-use uuid::Uuid;
+pub(crate) use session::{TerminalId, TerminalTarget, TerminalViewEvent};
 
 use crate::theme::Theme;
 use crate::ui::tokens;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TerminalViewEvent {
-    Focused,
-    OpenLink(String),
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TerminalCorners {
@@ -47,9 +41,7 @@ impl Default for TerminalCorners {
 
 pub(crate) struct TerminalView {
     cwd: PathBuf,
-    terminal_id: Uuid,
-    existing: Option<Uuid>,
-    daemon: DaemonSupervisor,
+    target: TerminalTarget,
     host: Option<Rc<GhosttyHost>>,
     connection: Option<Connection>,
     focus: FocusHandle,
@@ -72,17 +64,13 @@ pub(crate) struct TerminalView {
 impl TerminalView {
     pub fn new(
         cwd: PathBuf,
-        terminal_id: Uuid,
-        existing: Option<Uuid>,
-        daemon: DaemonSupervisor,
+        target: TerminalTarget,
         tab_focus: Option<FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             cwd,
-            terminal_id,
-            existing,
-            daemon,
+            target,
             host: None,
             connection: None,
             focus: tab_focus.unwrap_or_else(|| cx.focus_handle()),
@@ -114,10 +102,6 @@ impl TerminalView {
 
     pub fn working_directory(&self) -> &Path {
         &self.cwd
-    }
-
-    pub fn daemon_terminal_id(&self) -> Uuid {
-        self.terminal_id
     }
 
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
@@ -246,9 +230,7 @@ impl TerminalView {
         let Some(host) = &self.host else { return };
         let (updates, mut state) = mpsc::unbounded();
         match Connection::start(
-            self.daemon.clone(),
-            self.terminal_id,
-            self.existing,
+            self.target.clone(),
             self.cwd.clone(),
             (cols, rows),
             host,
@@ -263,16 +245,17 @@ impl TerminalView {
             }
         }
         self.focus_native(window, cx);
-        let terminal_id = self.terminal_id;
+        let terminal_id = self.target.id;
         cx.spawn(async move |weak, cx| {
             while let Some(update) = state.next().await {
                 if weak
                     .update(cx, |this, cx| {
                         // Ignore stale updates from an older connection after a restart.
-                        if this.terminal_id != terminal_id {
+                        if this.target.id != terminal_id {
                             return;
                         }
                         match update {
+                            Update::Source(source) => this.target.source = Some(source),
                             Update::State(status) => this.status = status,
                             Update::Gap => this.gap = true,
                             Update::InputInterrupted(detail) => {
@@ -304,13 +287,15 @@ impl TerminalView {
 
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connection = None;
-        self.terminal_id = Uuid::new_v4();
-        self.existing = None;
+        self.target.restart();
         self.status = Status::Connecting;
         self.error = None;
         self.gap = false;
         self.title.clear();
         if let Some(host) = &self.host {
+            // The same native host survives restart. Retire queued callbacks
+            // from the old shell before accepting input for the new one.
+            host.input_gate().pause();
             host.input_gate().resume();
             host.clear_screen();
         }
@@ -353,7 +338,7 @@ impl TerminalView {
                     .collect();
                 cx.notify();
             }
-            GhosttyEvent::OpenUrl(value) => cx.emit(TerminalViewEvent::OpenLink(value)),
+            GhosttyEvent::OpenUrl(value) => self.emit_link(value, cx),
             GhosttyEvent::Error(error) => {
                 self.error = Some(error);
                 cx.notify();

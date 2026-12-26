@@ -94,7 +94,7 @@ impl HostPicker {
             return;
         }
         let request = Uuid::new_v4();
-        let client = WorkspaceClient::new(self.client.clone());
+        let client = WorkspaceClient::new(self.source.client.clone());
         let worker = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(120))

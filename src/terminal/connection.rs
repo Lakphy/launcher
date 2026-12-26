@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::TerminalTarget;
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use crossbeam_channel::{Receiver, Sender, bounded, never, select};
 use futures::channel::mpsc::UnboundedSender;
-use launcher_client::{Command, DaemonClient, DaemonSupervisor, WireDriverEvent};
+use launcher_client::{Command, DaemonClient, WireDriverEvent};
 use uuid::Uuid;
 
 #[cfg(launcher_ghostty)]
@@ -26,6 +27,11 @@ impl InputGate {
     pub(super) fn generation(&self) -> Option<usize> {
         let value = self.0.load(Ordering::Acquire);
         (value & 1 == 0).then_some(value)
+    }
+
+    // Retire callbacks queued on the UI thread without changing pause state.
+    fn retire(&self) {
+        self.0.fetch_add(2, Ordering::AcqRel);
     }
 
     pub(super) fn pause(&self) {
@@ -59,6 +65,7 @@ pub(super) enum Status {
 }
 
 pub(super) enum Update {
+    Source(DaemonClient),
     #[cfg(not(launcher_ghostty))]
     Grid,
     State(Status),
@@ -84,9 +91,7 @@ pub(super) struct Connection {
 
 impl Connection {
     pub fn start(
-        daemon: DaemonSupervisor,
-        terminal: Uuid,
-        existing: Option<Uuid>,
+        target: TerminalTarget,
         cwd: PathBuf,
         size: (u16, u16),
         host: &TerminalHost,
@@ -102,11 +107,12 @@ impl Connection {
         std::thread::Builder::new()
             .name("launcher-terminal".into())
             .spawn(move || {
+                let TerminalTarget { id, daemon, source } = target;
                 let clients = daemon.subscribe_clients();
                 drop(daemon);
                 let mut stream = Stream {
-                    terminal,
-                    runtime: existing.unwrap_or_else(Uuid::new_v4),
+                    terminal: id.terminal,
+                    runtime: id.runtime,
                     cwd,
                     size,
                     writer,
@@ -124,7 +130,7 @@ impl Connection {
                     ready: false,
                     after_gap: false,
                 };
-                if let Err(error) = stream.run(clients, existing.is_none()) {
+                if let Err(error) = stream.run(clients, source) {
                     stream.publish(Update::Failed(error.to_string()));
                 }
             })?;
@@ -241,10 +247,15 @@ impl Stream {
         }
     }
 
-    fn run(&mut self, clients: Receiver<DaemonClient>, mut create: bool) -> Result<()> {
+    fn run(
+        &mut self,
+        clients: Receiver<DaemonClient>,
+        mut source: Option<DaemonClient>,
+    ) -> Result<()> {
+        let mut create = source.is_none();
         let mut epoch = None;
         loop {
-            let client = select! {
+            let client = crossbeam_channel::select_biased! {
                 recv(self.shutdown) -> _ => return Ok(()),
                 recv(clients) -> client => client?,
             };
@@ -252,11 +263,16 @@ impl Stream {
                 continue;
             }
             let info = client.daemon_info();
-            if epoch.is_some() && info.epoch != epoch {
+            if source
+                .take()
+                .is_some_and(|expected| !expected.same_connection(&client))
+                || (epoch.is_some() && info.epoch != epoch)
+            {
                 self.publish(Update::State(Status::Exited(None)));
                 return Ok(());
             }
             epoch = info.epoch;
+            self.publish(Update::Source(client.clone()));
             let managed = info.capabilities.iter().any(|c| c == "terminalV2");
             ensure!(
                 managed || !info.capabilities.iter().any(|c| c == "hostWorkspace"),
@@ -269,6 +285,7 @@ impl Stream {
             loop {
                 // New transport or overflow: never replay keystrokes queued
                 // while the previous subscription was going away.
+                self.input_gate.retire();
                 self.discard_input(None);
                 let route = client.subscribe_terminal(self.terminal, self.runtime)?;
                 let command = if create {
@@ -600,6 +617,17 @@ mod tests {
         };
         assert_eq!(first, &paste[..WRITE_CHUNK]);
         assert_eq!(last, &[0, 1, 2, b'\r']);
+    }
+
+    #[test]
+    fn reconnect_retires_old_callbacks_without_resuming_a_paused_gate() {
+        let gate = InputGate::default();
+        let previous = gate.generation().unwrap();
+        gate.retire();
+        assert_ne!(gate.generation().unwrap(), previous);
+        gate.pause();
+        gate.retire();
+        assert_eq!(gate.generation(), None);
     }
 
     #[test]

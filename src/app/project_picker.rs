@@ -123,18 +123,18 @@ impl Launcher {
             });
         }
         let theme = Theme::current(cx);
-        let selected_project = self.state.selected_project;
+        let selected_project = self.server.state.selected_project;
         let projectless_selected = self.selected_project().is_some_and(Project::is_projectless);
         let projects = Rc::new(visible_project_entries(
-            &self.state.projects,
+            &self.server.state.projects,
             selected_project,
             self.project_search.read(cx).content(),
             &mut self.project_picker_matcher.borrow_mut(),
-            self.home_directory.as_deref(),
+            self.server.home_directory.as_deref(),
         ));
         let action_count = projects.len() + ProjectPickerAction::PINNED.len();
         let rem = px(launcher_client::persistence::sanitized_ui_font_size(
-            self.state.ui_font_size,
+            self.device.read().ui_font_size,
         ));
         let row_height = (tokens::font::body_line().to_pixels(rem)
             + tokens::font::caption_line().to_pixels(rem))
@@ -454,7 +454,7 @@ impl Launcher {
     fn apply_project_picker_action(&mut self, action: ProjectPickerAction, cx: &mut Context<Self>) {
         match action {
             ProjectPickerAction::Select(project_id) => {
-                if self.state.selected_project != Some(project_id) {
+                if self.server.state.selected_project != Some(project_id) {
                     self.select_project_from_composer(project_id, cx);
                 }
             }

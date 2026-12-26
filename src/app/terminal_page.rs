@@ -11,11 +11,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{ClickEvent, actions, hsla};
-use launcher_client::{Command, ResponsePayload, TerminalInfo};
+use launcher_client::TerminalInfo;
 
 use super::*;
 use crate::platform::key_binding;
-use crate::terminal::{TerminalCorners, TerminalViewEvent};
+use crate::terminal::{TerminalCorners, TerminalId, TerminalTarget, TerminalViewEvent};
+
+mod directory;
+pub(super) use directory::DirectoryTerminals;
+#[cfg(test)]
+pub(super) use directory::TerminalListingRequest;
 
 actions!(launcher_terminal_page, [CancelTerminalGroupRename]);
 
@@ -735,9 +740,6 @@ pub(super) struct TerminalPageState {
     pub(super) pending_focus: Option<Uuid>,
     pub(super) renaming_group: Option<Uuid>,
     pub(super) group_rename_input: Entity<TextInput>,
-    pub(super) directory_terminals: QueryCache<PathBuf, Result<Vec<TerminalInfo>, String>>,
-    pub(super) visible_directory_terminals:
-        Option<(PathBuf, Arc<Result<Vec<TerminalInfo>, String>>)>,
 }
 
 impl TerminalPageState {
@@ -752,29 +754,7 @@ impl TerminalPageState {
             pending_focus: None,
             renaming_group: None,
             group_rename_input,
-            directory_terminals: QueryCache::new(4),
-            visible_directory_terminals: None,
         }
-    }
-
-    pub(super) fn clear_directory_terminals(&mut self) {
-        self.directory_terminals.clear();
-        self.visible_directory_terminals = None;
-    }
-
-    /// Returns the current listing for `cwd`, or the previous listing for the
-    /// same `cwd` while a refresh is in flight so the overview does not flicker
-    /// back to zero. Never reuses another workspace's listing.
-    pub(super) fn snapshot_directory_terminals(
-        &self,
-        cwd: &PathBuf,
-    ) -> Option<Arc<Result<Vec<TerminalInfo>, String>>> {
-        self.directory_terminals.peek(cwd).or_else(|| {
-            self.visible_directory_terminals
-                .as_ref()
-                .filter(|(path, _)| path == cwd)
-                .map(|(_, result)| Arc::clone(result))
-        })
     }
 
     pub(super) fn active_tab_ref(&self) -> Option<&TerminalPageTab> {
@@ -809,13 +789,13 @@ impl TerminalPageState {
 
     pub(super) fn locate_daemon_terminal(
         &self,
-        daemon_id: Uuid,
+        target: &TerminalTarget,
         cx: &App,
     ) -> Option<(usize, Uuid)> {
         for (index, tab) in self.tabs.iter().enumerate() {
             let mut found = None;
             tab.root.for_each_pane(&mut |pane| {
-                if found.is_none() && pane.view.read(cx).daemon_terminal_id() == daemon_id {
+                if found.is_none() && pane.view.read(cx).matches_target(target) {
                     found = Some(pane.id);
                 }
             });
@@ -1113,13 +1093,13 @@ impl Launcher {
             .or_else(|| self.terminal_page.view_by_id(id))
     }
 
-    pub(super) fn has_open_daemon_terminal(&self, daemon_id: Uuid, cx: &App) -> bool {
+    pub(super) fn has_open_daemon_terminal(&self, target: &TerminalTarget, cx: &App) -> bool {
         self.right_panel_terminals
             .values()
-            .any(|view| view.read(cx).daemon_terminal_id() == daemon_id)
+            .any(|view| view.read(cx).matches_target(target))
             || self
                 .terminal_page
-                .locate_daemon_terminal(daemon_id, cx)
+                .locate_daemon_terminal(target, cx)
                 .is_some()
     }
 
@@ -1130,18 +1110,19 @@ impl Launcher {
     }
 
     fn terminal_page_default_cwd(&self) -> PathBuf {
-        if let Some(home) = &self.home_directory {
+        if let Some(home) = &self.server.home_directory {
             return home.clone();
         }
         if let Some(workspace) = self.selected_workspace_path() {
             return workspace.to_path_buf();
         }
         if let Some(project) = self
+            .server
             .state
             .projects
             .iter()
             .find(|project| !project.is_projectless())
-            .or_else(|| self.state.projects.first())
+            .or_else(|| self.server.state.projects.first())
         {
             return project.path.clone();
         }
@@ -1167,22 +1148,15 @@ impl Launcher {
     pub(super) fn build_daemon_terminal(
         &mut self,
         cwd: PathBuf,
-        id: Uuid,
-        existing_runtime: Option<Uuid>,
+        existing: Option<TerminalTarget>,
         tab_focus: Option<FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
-        self.terminal_page.directory_terminals.invalidate(&cwd);
-        let view = cx.new(|cx| {
-            TerminalView::new(
-                cwd,
-                id,
-                existing_runtime,
-                self.daemon.clone(),
-                tab_focus,
-                cx,
-            )
+        self.server.directory_terminals.invalidate_path(&cwd);
+        let target = existing.unwrap_or_else(|| {
+            TerminalTarget::create(self.server.key(), self.server.daemon.clone())
         });
+        let view = cx.new(|cx| TerminalView::new(cwd, target, tab_focus, cx));
         // Ghostty notifies only on metadata changes. The GPUI renderer sends
         // a separate metadata event so grid updates stay in its own view.
         #[cfg(launcher_ghostty)]
@@ -1192,9 +1166,17 @@ impl Launcher {
             if matches!(event, TerminalViewEvent::Metadata) {
                 cx.notify();
             }
-            if let TerminalViewEvent::OpenLink(target) = event {
-                let base = view.read(cx).working_directory().to_owned();
-                if !this.open_transcript_link_from(target, Some(base), cx) {
+            if let TerminalViewEvent::OpenLink { id, client, target } = event {
+                let view = view.read(cx);
+                if view.daemon_terminal_id() != *id {
+                    return;
+                }
+                let base = view.working_directory().to_owned();
+                let source = server::Connection {
+                    key: id.server,
+                    client: client.clone(),
+                };
+                if !this.open_host_link_from(source, target, Some(base), cx) {
                     cx.open_url(target);
                 }
             }
@@ -1206,25 +1188,23 @@ impl Launcher {
     fn build_terminal_pane(
         &mut self,
         cwd: PathBuf,
-        existing: Option<(Uuid, Uuid)>,
+        existing: Option<TerminalTarget>,
         cx: &mut Context<Self>,
-    ) -> Option<TerminalPane> {
-        let (id, existing_runtime) = match existing {
-            Some((terminal_id, runtime_id)) => (terminal_id, Some(runtime_id)),
-            None => (Uuid::new_v4(), None),
-        };
-        let view = self.build_daemon_terminal(cwd.clone(), id, existing_runtime, None, cx);
+    ) -> TerminalPane {
+        // Keep focus, splits and native visibility independent of wire ids.
+        let id = Uuid::new_v4();
+        let view = self.build_daemon_terminal(cwd.clone(), existing, None, cx);
         cx.subscribe(
             &view,
             move |this: &mut Self, _, event: &TerminalViewEvent, cx| {
-                if *event == TerminalViewEvent::Focused {
+                if matches!(event, TerminalViewEvent::Focused) {
                     this.mark_terminal_pane_active(id, cx);
                 }
             },
         )
         .detach();
 
-        Some(TerminalPane { id, cwd, view })
+        TerminalPane { id, cwd, view }
     }
 
     fn mark_terminal_pane_active(&mut self, pane_id: Uuid, cx: &mut Context<Self>) {
@@ -1243,7 +1223,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.terminal_page.directory_terminals.invalidate(&pane.cwd);
+        self.server
+            .directory_terminals
+            .invalidate(pane.view.read(cx));
         #[cfg(launcher_ghostty)]
         {
             if self.visible_terminals.remove(&pane.id) {
@@ -1267,9 +1249,7 @@ impl Launcher {
         insert_at: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane) = self.build_terminal_pane(cwd, None, cx) else {
-            return;
-        };
+        let pane = self.build_terminal_pane(cwd, None, cx);
         let pane_id = pane.id;
 
         let index = if let Some(group_id) = group_id {
@@ -1299,11 +1279,16 @@ impl Launcher {
         cx.notify();
     }
 
-    fn attach_terminal_page_session(&mut self, info: &TerminalInfo, cx: &mut Context<Self>) {
-        if let Some((index, pane_id)) = self
-            .terminal_page
-            .locate_daemon_terminal(info.terminal_id, cx)
-        {
+    fn attach_terminal_page_session(
+        &mut self,
+        source: &server::Connection,
+        info: &TerminalInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.server.terminal_attachment(source, info) else {
+            return;
+        };
+        if let Some((index, pane_id)) = self.terminal_page.locate_daemon_terminal(&target, cx) {
             if let Some(group_id) = self.terminal_page.tabs[index].group_id
                 && let Some(group) = self.terminal_page.group_mut(group_id)
             {
@@ -1317,17 +1302,11 @@ impl Launcher {
             cx.notify();
             return;
         }
-        if self.has_open_daemon_terminal(info.terminal_id, cx) {
+        if self.has_open_daemon_terminal(&target, cx) {
             self.show_toast(tr!("right_panel.terminal_open_elsewhere"));
             return;
         }
-        let Some(pane) = self.build_terminal_pane(
-            info.cwd.clone(),
-            Some((info.terminal_id, info.runtime_id)),
-            cx,
-        ) else {
-            return;
-        };
+        let pane = self.build_terminal_pane(info.cwd.clone(), Some(target), cx);
         let pane_id = pane.id;
         let index = self.terminal_page.tabs.len();
         self.terminal_page
@@ -1337,103 +1316,6 @@ impl Launcher {
         self.terminal_page.pending_tab_reveal = Some(self.visual_strip_index_for_tab(index));
         self.terminal_page.pending_focus = Some(pane_id);
         cx.notify();
-    }
-
-    pub(super) fn supports_terminal_v2(&self) -> bool {
-        self.daemon
-            .client()
-            .daemon_info()
-            .capabilities
-            .iter()
-            .any(|cap| cap == "terminalV2")
-    }
-
-    pub(super) fn invalidate_revealed_workspace_terminals(&mut self) {
-        if let Some(path) = self.selected_workspace_path().map(Path::to_owned)
-            && !self.terminal_page.directory_terminals.is_loading(&path)
-        {
-            self.terminal_page.directory_terminals.invalidate(&path);
-        }
-    }
-
-    /// Non-blocking cache read for the right panel overview: returns immediately
-    /// when cached or already in flight, and spawns one background RPC on miss.
-    pub(super) fn request_directory_terminals(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
-        let client = self.daemon.client();
-        if client.is_disconnected() || !self.supports_terminal_v2() {
-            return;
-        }
-        match self.terminal_page.directory_terminals.read(&cwd) {
-            Query::Ready(result) => {
-                self.terminal_page.visible_directory_terminals = Some((cwd, result));
-            }
-            Query::Pending => {}
-            Query::Missing(token) => self.spawn_directory_terminals_fetch(cwd, token, cx),
-        }
-    }
-
-    pub(super) fn refresh_terminal_page_directory(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
-        if self.terminal_page.directory_terminals.is_loading(&cwd) {
-            return;
-        }
-        self.terminal_page.directory_terminals.invalidate(&cwd);
-        let Query::Missing(token) = self.terminal_page.directory_terminals.read(&cwd) else {
-            return;
-        };
-        self.spawn_directory_terminals_fetch(cwd, token, cx);
-        cx.notify();
-    }
-
-    fn spawn_directory_terminals_fetch(
-        &self,
-        cwd: PathBuf,
-        token: crate::query::FetchToken<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let origin = self.daemon.client();
-        let request_client = origin.clone();
-        let request_cwd = cwd.clone();
-        cx.spawn(async move |weak, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if !request_client
-                        .daemon_info()
-                        .capabilities
-                        .iter()
-                        .any(|cap| cap == "terminalV2")
-                    {
-                        return Err(tr!("right_panel.terminal_unsupported"));
-                    }
-                    match request_client.request(
-                        Uuid::nil(),
-                        Uuid::nil(),
-                        Command::ListTerminals { cwd: request_cwd },
-                    ) {
-                        Ok(ResponsePayload::TerminalList { terminals }) => Ok(terminals),
-                        Err(error) => Err(error.to_string()),
-                        _ => Err(tr!("terminal.transport_failed")),
-                    }
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if !origin.same_connection(&this.daemon.client()) {
-                    this.terminal_page.directory_terminals.abandon(token);
-                    return;
-                }
-                if this
-                    .terminal_page
-                    .directory_terminals
-                    .fulfill(token, result)
-                {
-                    if let Some(snapshot) = this.terminal_page.directory_terminals.peek(&cwd) {
-                        this.terminal_page.visible_directory_terminals = Some((cwd, snapshot));
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub(super) fn select_terminal_page_tab(
@@ -1468,11 +1350,11 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let Some(active_index) = self.terminal_page.active_tab else {
-            crate::platform::hide_window(window);
+            self.close_workbench(window, cx);
             return;
         };
         let Some(tab) = self.terminal_page.tabs.get(active_index) else {
-            crate::platform::hide_window(window);
+            self.close_workbench(window, cx);
             return;
         };
         if tab.pane_count() <= 1 {
@@ -1628,9 +1510,7 @@ impl Launcher {
             return;
         };
 
-        let Some(new_pane) = self.build_terminal_pane(cwd, None, cx) else {
-            return;
-        };
+        let new_pane = self.build_terminal_pane(cwd, None, cx);
         let new_pane_id = new_pane.id;
         let new_focus = new_pane.view.read(cx).focus_handle(cx);
 
@@ -2417,8 +2297,9 @@ impl Launcher {
             .active_tab_ref()
             .map(|tab| tab.active_pane_ref().cwd.clone());
         let has_active_tab = self.terminal_page.active_tab_ref().is_some();
-        let home_dir = self.home_directory.clone();
+        let home_dir = self.server.home_directory.clone();
         let projects = self
+            .server
             .state
             .projects
             .iter()
@@ -2868,10 +2749,12 @@ impl Launcher {
             let view = active_pane.view.read(cx);
             let label =
                 SharedString::from(view.custom_title().map(str::to_owned).unwrap_or_else(|| {
-                    fallback_tab_label(&tab_cwd, self.home_directory.as_deref())
+                    fallback_tab_label(&tab_cwd, self.server.home_directory.as_deref())
                 }));
-            let path_display =
-                super::settings::abbreviate_home_path(&tab_cwd, self.home_directory.as_deref());
+            let path_display = super::settings::abbreviate_home_path(
+                &tab_cwd,
+                self.server.home_directory.as_deref(),
+            );
             let tooltip_text = if view.custom_title().is_some() {
                 format!("{label} · {path_display}")
             } else {
@@ -3504,9 +3387,11 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        let loading = self.terminal_page.directory_terminals.is_loading(&cwd);
-        let entries = self.terminal_page.snapshot_directory_terminals(&cwd);
-        let refresh_cwd = cwd.clone();
+        let listing = &self.server.directory_terminals;
+        let loading = listing.is_loading(&cwd);
+        let entries = listing.snapshot(&cwd);
+        let refresh_source = self.server.applied_connection();
+        let refresh_cwd = cwd;
 
         let mut section = div()
             .w_full()
@@ -3538,7 +3423,7 @@ impl Launcher {
                     tr!("terminal.running_sessions")
                 })
                 .on_activation(cx, move |this, _, cx| {
-                    this.refresh_terminal_page_directory(refresh_cwd.clone(), cx);
+                    this.refresh_terminal_page_directory(&refresh_source, refresh_cwd.clone(), cx);
                 }),
             );
 
@@ -3554,7 +3439,13 @@ impl Launcher {
             }
             for item in items {
                 let item = item.clone();
-                let key = format!("terminal-page-attach-{}", item.terminal_id);
+                let source = self.server.applied_connection();
+                let key = format!(
+                    "terminal-page-attach-{}-{}-{}",
+                    source.key(),
+                    item.terminal_id,
+                    item.runtime_id
+                );
                 let focus = self.transcript_control_focus(key.clone(), cx);
                 let status = if item.exited {
                     tr!("terminal.process_exited")
@@ -3587,9 +3478,9 @@ impl Launcher {
                     .child(status)
                     .on_activation(cx, move |this, _, cx| {
                         if in_workspace {
-                            this.attach_workspace_terminal(&item, cx);
+                            this.attach_workspace_terminal(&source, &item, cx);
                         } else {
-                            this.attach_terminal_page_session(&item, cx);
+                            this.attach_terminal_page_session(&source, &item, cx);
                         }
                     }),
                 );

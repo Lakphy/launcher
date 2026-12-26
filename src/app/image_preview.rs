@@ -101,20 +101,24 @@ impl Launcher {
         let cache_key = reference.to_owned();
         let fetch_reference = cache_key.clone();
         let daemon_path = daemon_path.map(Path::to_path_buf);
-        let daemon = self.daemon.clone();
+        let origin = self.server.applied_connection();
         cx.spawn(async move |launcher, cx| {
+            let client = origin.client.clone();
             let image = cx
                 .background_executor()
                 .spawn(async move {
-                    launcher_client::persistence::read_remote_reference(
+                    launcher_client::persistence::read_remote_reference_from(
                         &fetch_reference,
                         daemon_path.as_deref(),
-                        &daemon,
+                        &client,
                     )
                     .map(|bytes| Arc::new(gpui::Image::from_bytes(format, bytes)))
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
+                if !launcher.server.accepts(&origin) {
+                    return;
+                }
                 launcher.remote_images.borrow_mut().insert(
                     cache_key,
                     image.map_or(RemoteImageState::Unavailable, RemoteImageState::Ready),

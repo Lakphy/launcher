@@ -79,9 +79,10 @@ fn background_work_count_summary(processes: usize, agents: usize) -> String {
 impl Launcher {
     pub(in crate::app) fn background_activity_summary(&self) -> String {
         let Some(registry) = self
+            .server
             .state
             .selected_session
-            .and_then(|id| self.background_work.get(&id))
+            .and_then(|id| self.server.background_work.get(&id))
         else {
             return String::new();
         };
@@ -91,7 +92,7 @@ impl Launcher {
 
     pub(in crate::app) fn render_background_overview(&self, cx: &mut Context<Self>) -> Option<Div> {
         let session_id = self.selected_session()?.id;
-        let registry = self.background_work.get(&session_id);
+        let registry = self.server.background_work.get(&session_id);
         let overview = registry
             .map(BackgroundWorkRegistry::overview)
             .unwrap_or_default();
@@ -206,7 +207,7 @@ impl Launcher {
                     )
                     .child(icon(glyph, 15.0, theme.text_tertiary))
                     .on_activation(cx, move |this, _, cx| {
-                        if let Some(registry) = this.background_work.get_mut(&session_id) {
+                        if let Some(registry) = this.server.background_work.get_mut(&session_id) {
                             registry.finished_expanded = !registry.finished_expanded;
                             cx.notify();
                         }

@@ -1,5 +1,6 @@
 //! Desktop-owned preferences and RPC proxies for daemon-owned task state.
 
+mod device;
 mod draft_quit;
 mod saves;
 
@@ -17,76 +18,25 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Command, DaemonExposureSettings, DaemonSettings, DaemonSupervisor, ResponsePayload};
+use crate::{Command, DaemonSettings, DaemonSupervisor, ResponsePayload};
 use launcher_protocol::computer_use::ComputerAppGrant;
-use launcher_protocol::i18n::AppLanguage;
 use launcher_protocol::identity::DATA_DIRECTORY_NAME;
 use launcher_protocol::model::{
-    AgentSession, FavoriteModel, Project, ProviderKind, ProviderResumeCursor,
-    ProviderSessionHistory, ProviderSessionSummary, RuntimeMode,
+    AgentSession, Project, ProviderKind, ProviderResumeCursor, ProviderSessionHistory,
+    ProviderSessionSummary, RuntimeMode,
 };
 use launcher_protocol::persistence::{ConditionalDraftChange, ExpectedDraft};
-use launcher_protocol::theme::ThemePreference;
 
+pub use device::*;
 pub use launcher_protocol::persistence::{
     ComposerDraft, ComposerDraftAttachment, ComposerDraftChange, ComposerDraftKey,
     ComposerDraftTarget, ComposerDrafts, SessionMessageMatch,
 };
 
 const STATE_VERSION: u32 = 5;
-const APP_STATE_VERSION: u32 = 1;
-
-pub const DEFAULT_SIDEBAR_WIDTH: f32 = 252.0;
-pub const DEFAULT_RIGHT_PANEL_WIDTH: f32 = 460.0;
-
-/// How the desktop groups task history in the sidebar.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SidebarGrouping {
-    Project,
-    #[default]
-    Updated,
-}
-
-/// Direction of task history inside the sidebar's current grouping.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SidebarOrdering {
-    #[default]
-    Newest,
-    Oldest,
-}
-
-fn default_sidebar_visibility() -> bool {
-    true
-}
-
-fn default_right_panel_visibility() -> bool {
-    false
-}
 
 fn default_computer_use_enabled() -> bool {
     false
-}
-
-fn default_ui_font_size() -> f32 {
-    DEFAULT_UI_FONT_SIZE
-}
-
-fn default_code_font_size() -> f32 {
-    DEFAULT_CODE_FONT_SIZE
-}
-
-fn default_render_math() -> bool {
-    true
-}
-
-fn default_sidebar_width() -> f32 {
-    DEFAULT_SIDEBAR_WIDTH
-}
-
-fn default_right_panel_width() -> f32 {
-    DEFAULT_RIGHT_PANEL_WIDTH
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -410,124 +360,7 @@ fn quit_worker<T: Send + 'static>(
     }
 }
 
-/// A quit recovery copy must be visible even if GPUI ends the process while
-/// sync_all is still waiting on disk. Only publish a complete, private file.
-/// This protects a normal process exit, not a power loss before the sync.
-fn write_quit_recovery(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let data = serde_json::to_vec_pretty(value).map_err(to_io_error)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary)?;
-    if let Err(error) = file
-        .write_all(&data)
-        .and_then(|_| fs::rename(&temporary, path))
-    {
-        drop(file);
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    file.sync_all()
-}
-
-/// Last observed main-window frame in logical pixels. GPUI window bounds are
-/// relative to the display the window sits on, so the frame only means
-/// something together with `display` — the stable display UUID (Zed persists
-/// the same pair; display *ids* renumber across reboots and replugs). While
-/// the window is maximized or fullscreen these bounds keep the floating frame
-/// the window returns to, not the screen-filling one.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-pub struct PersistedWindowState {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    #[serde(default)]
-    pub maximized: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct AppSettings {
-    pub favorite_models: Vec<FavoriteModel>,
-    pub theme: ThemePreference,
-    pub language: AppLanguage,
-    /// Base text size for the interface, in pixels: chrome and prose are
-    /// authored against the 14px default and scale from it. Hand-edited
-    /// values are clamped when applied.
-    pub ui_font_size: f32,
-    /// Text size for code surfaces — the file editor, diffs, code blocks,
-    /// and tool output — in pixels. Hand-edited values are clamped when
-    /// applied.
-    pub code_font_size: f32,
-    pub render_math: bool,
-    pub daemon_exposure: DaemonExposureSettings,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            favorite_models: Vec::new(),
-            theme: ThemePreference::System,
-            language: AppLanguage::default(),
-            ui_font_size: DEFAULT_UI_FONT_SIZE,
-            code_font_size: DEFAULT_CODE_FONT_SIZE,
-            render_math: true,
-            daemon_exposure: DaemonExposureSettings::default(),
-        }
-    }
-}
-
-pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
-pub const DEFAULT_CODE_FONT_SIZE: f32 = 13.0;
-
-/// Bounds a possibly hand-edited font size to something the layout survives.
-fn sanitized_font_size(size: f32, fallback: f32) -> f32 {
-    if size.is_finite() {
-        size.clamp(9.0, 24.0)
-    } else {
-        fallback
-    }
-}
-
-pub fn sanitized_ui_font_size(size: f32) -> f32 {
-    sanitized_font_size(size, DEFAULT_UI_FONT_SIZE)
-}
-
-pub fn sanitized_code_font_size(size: f32) -> f32 {
-    sanitized_font_size(size, DEFAULT_CODE_FONT_SIZE)
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct AppState {
-    app_state_version: u32,
-    #[serde(default = "default_sidebar_visibility")]
-    sidebar_visible: bool,
-    #[serde(default = "default_right_panel_visibility")]
-    right_panel_visible: bool,
-    #[serde(default = "default_sidebar_width")]
-    sidebar_width: f32,
-    #[serde(default)]
-    sidebar_grouping: SidebarGrouping,
-    #[serde(default)]
-    sidebar_ordering: SidebarOrdering,
-    #[serde(default = "default_right_panel_width")]
-    right_panel_width: f32,
-    /// Whether markdown files in the right panel open as a rendered preview
-    /// instead of source. One global mode, not per file.
-    #[serde(default)]
-    markdown_preview: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    window_state: Option<PersistedWindowState>,
-}
-
+/// One host's task catalog, workspace flags and provider settings.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PersistedState {
     pub version: u32,
@@ -548,38 +381,6 @@ pub struct PersistedState {
     pub last_context_window: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remembered_model_traits: Vec<RememberedModelTraits>,
-    #[serde(default)]
-    pub favorite_models: Vec<FavoriteModel>,
-    #[serde(default)]
-    pub theme: ThemePreference,
-    #[serde(default)]
-    pub language: AppLanguage,
-    #[serde(default = "default_ui_font_size")]
-    pub ui_font_size: f32,
-    #[serde(default = "default_code_font_size")]
-    pub code_font_size: f32,
-    #[serde(default = "default_render_math")]
-    pub render_math: bool,
-    #[serde(default)]
-    pub daemon_exposure: DaemonExposureSettings,
-    #[serde(default = "default_sidebar_visibility")]
-    pub sidebar_visible: bool,
-    #[serde(default = "default_right_panel_visibility")]
-    pub right_panel_visible: bool,
-    #[serde(default = "default_sidebar_width")]
-    pub sidebar_width: f32,
-    #[serde(default)]
-    pub sidebar_grouping: SidebarGrouping,
-    #[serde(default)]
-    pub sidebar_ordering: SidebarOrdering,
-    #[serde(default = "default_right_panel_width")]
-    pub right_panel_width: f32,
-    /// Whether markdown files in the right panel open as a rendered preview
-    /// instead of source. One global mode, not per file.
-    #[serde(default)]
-    pub markdown_preview: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_state: Option<PersistedWindowState>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub unread_sessions: HashSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -642,21 +443,6 @@ impl PersistedState {
             last_service_tier: None,
             last_context_window: None,
             remembered_model_traits: Vec::new(),
-            favorite_models: Vec::new(),
-            theme: ThemePreference::System,
-            language: AppLanguage::default(),
-            ui_font_size: DEFAULT_UI_FONT_SIZE,
-            code_font_size: DEFAULT_CODE_FONT_SIZE,
-            render_math: true,
-            daemon_exposure: DaemonExposureSettings::default(),
-            sidebar_visible: true,
-            right_panel_visible: false,
-            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
-            sidebar_grouping: SidebarGrouping::Updated,
-            sidebar_ordering: SidebarOrdering::Newest,
-            right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
-            markdown_preview: false,
-            window_state: None,
             unread_sessions: HashSet::new(),
             pinned_repositories: Vec::new(),
             computer_use_enabled: false,
@@ -788,64 +574,19 @@ impl PersistedState {
         self.computer_use_allowed_apps = settings.computer_use_allowed_apps;
         self.disabled_providers = settings.disabled_providers;
         self.provider_binary_overrides = settings.provider_binary_overrides;
-        if let Some(value) = settings.extra.get("workspace_pins")
-            && let Ok(pins) = serde_json::from_value(value.clone())
-        {
-            self.pinned_repositories = pins;
-        }
-        if let Some(value) = settings.extra.get("workspace_unread")
-            && let Ok(unread) = serde_json::from_value(value.clone())
-        {
-            self.unread_sessions = unread;
-        }
+        // A catalog refresh replaces the host's complete settings. Missing
+        // keys must clear previous flags so they cannot be re-published.
+        self.pinned_repositories = settings
+            .extra
+            .get("workspace_pins")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        self.unread_sessions = settings
+            .extra
+            .get("workspace_unread")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
         self.daemon_settings_extra = settings.extra;
-    }
-
-    fn app_settings(&self) -> AppSettings {
-        AppSettings {
-            favorite_models: self.favorite_models.clone(),
-            theme: self.theme,
-            language: self.language,
-            ui_font_size: self.ui_font_size,
-            code_font_size: self.code_font_size,
-            render_math: self.render_math,
-            daemon_exposure: self.daemon_exposure.clone(),
-        }
-    }
-
-    fn app_state(&self) -> AppState {
-        AppState {
-            app_state_version: APP_STATE_VERSION,
-            sidebar_visible: self.sidebar_visible,
-            right_panel_visible: self.right_panel_visible,
-            sidebar_width: self.sidebar_width,
-            sidebar_grouping: self.sidebar_grouping,
-            sidebar_ordering: self.sidebar_ordering,
-            right_panel_width: self.right_panel_width,
-            markdown_preview: self.markdown_preview,
-            window_state: self.window_state,
-        }
-    }
-
-    fn apply_app_settings(&mut self, settings: AppSettings) {
-        self.favorite_models = settings.favorite_models;
-        self.theme = settings.theme;
-        self.language = settings.language;
-        self.ui_font_size = sanitized_ui_font_size(settings.ui_font_size);
-        self.code_font_size = sanitized_code_font_size(settings.code_font_size);
-        self.render_math = settings.render_math;
-        self.daemon_exposure = settings.daemon_exposure;
-    }
-
-    fn apply_app_state(&mut self, app_state: AppState) {
-        self.sidebar_visible = app_state.sidebar_visible;
-        self.right_panel_visible = app_state.right_panel_visible;
-        self.sidebar_width = app_state.sidebar_width;
-        self.sidebar_grouping = app_state.sidebar_grouping;
-        self.sidebar_ordering = app_state.sidebar_ordering;
-        self.right_panel_width = app_state.right_panel_width;
-        self.markdown_preview = app_state.markdown_preview;
-        self.window_state = app_state.window_state;
     }
 
     fn persistable_unread_sessions(&self) -> HashSet<Uuid> {
@@ -925,22 +666,32 @@ impl PersistedState {
     }
 }
 
+fn default_data_directory() -> PathBuf {
+    if cfg!(debug_assertions) {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+            .join("temp")
+    } else {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(DATA_DIRECTORY_NAME)
+    }
+}
+
 fn configuration_directory() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(".launcher")
 }
 
-fn default_app_settings_path() -> PathBuf {
+pub(crate) fn default_app_settings_path() -> PathBuf {
     if cfg!(debug_assertions) {
-        StateStore::default_path().with_file_name("app.json")
+        default_data_directory().join("app.json")
     } else {
         configuration_directory().join("app.json")
     }
-}
-
-fn default_app_state_path() -> PathBuf {
-    StateStore::default_path().with_file_name("state.json")
 }
 
 /// Address bindings contain only canonical service URLs and public UUIDs.
@@ -979,141 +730,8 @@ fn service_binding_at(
     }
 }
 
-fn read_app_state_file(path: &Path) -> Option<AppState> {
-    let bytes = fs::read(path)
-        .inspect_err(|error| {
-            if error.kind() != io::ErrorKind::NotFound {
-                launcher_diagnostics::failed("state.read_failed", error);
-            }
-        })
-        .ok()?;
-    let app_state = serde_json::from_slice::<AppState>(&bytes)
-        .inspect_err(|_| {
-            launcher_diagnostics::Event::new("state.invalid_json").warn();
-        })
-        .ok()?;
-    (app_state.app_state_version == APP_STATE_VERSION).then_some(app_state)
-}
-
-// A completed quit snapshot can outlive the process between publication
-// and sync_all. Only restore complete, owned preference documents. Never
-// replace a newer hand edit, follow a symbolic link or replay a task here.
-fn recover_preference(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> io::Result<()> {
-    let staged = path.with_extension("json.quit");
-    let metadata = match fs::symlink_metadata(&staged) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if !valid(&fs::read(&staged)?) {
-        launcher_diagnostics::Event::new("preferences.recovery_invalid").warn();
-        return Ok(());
-    }
-    if let Ok(current) = fs::symlink_metadata(path) {
-        if !current.is_file() {
-            return Ok(());
-        }
-        if current.modified()? > metadata.modified()? {
-            return fs::remove_file(staged);
-        }
-    }
-    fs::rename(staged, path)?;
-    launcher_diagnostics::Event::new("preferences.recovered").emit();
-    Ok(())
-}
-
-fn load_app_state(path: &Path) -> Option<AppState> {
-    if let Err(error) = recover_preference(path, |bytes| {
-        serde_json::from_slice::<AppState>(bytes)
-            .is_ok_and(|s| s.app_state_version == APP_STATE_VERSION)
-    }) {
-        launcher_diagnostics::failed("state.recovery_failed", &error);
-    }
-    read_app_state_file(path)
-}
-
-/// Read the last persisted window frame ahead of the full state load. The
-/// main window opens before the daemon connection and `StateStore` exist, and
-/// `WindowOptions` needs its frame at `open_window` time.
-pub fn load_window_state() -> Option<PersistedWindowState> {
-    load_app_state(&default_app_state_path())?.window_state
-}
-
-fn default_legacy_settings_paths() -> Vec<PathBuf> {
-    if cfg!(debug_assertions) {
-        vec![StateStore::default_path().with_file_name("settings.json")]
-    } else {
-        vec![configuration_directory().join("settings.json")]
-    }
-}
-
-// Both structs have serde defaults. Deserializing alone would silently
-// generate a new listener token for a partial document such as "{}".
-fn has_saved_token(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| {
-        value
-            .get("daemon_exposure")
-            .and_then(|daemon| daemon.get("token"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|token| !token.trim().is_empty())
-    })
-}
-
-fn read_app_settings_source(
-    app_settings_path: &Path,
-    legacy_settings_paths: &[PathBuf],
-) -> io::Result<Option<(Vec<u8>, bool)>> {
-    let recovered = recover_preference(app_settings_path, |bytes| {
-        has_saved_token(bytes) && serde_json::from_slice::<AppSettings>(bytes).is_ok()
-    });
-    match fs::read(app_settings_path) {
-        Ok(bytes) => {
-            if let Err(error) = recovered {
-                launcher_diagnostics::failed("settings.recovery_failed", &error);
-            }
-            return Ok(Some((bytes, true)));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => recovered?,
-        Err(error) => return Err(error),
-    }
-    for path in legacy_settings_paths {
-        match fs::read(path) {
-            Ok(bytes) => return Ok(Some((bytes, false))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(None)
-}
-
-/// Load the app-owned launch settings before the managed daemon starts.
-/// Missing settings are initialized immediately so its bearer token remains
-/// stable between this process launch and the later UI state load.
-pub fn load_or_create_app_settings() -> io::Result<AppSettings> {
-    let path = default_app_settings_path();
-    let source = read_app_settings_source(&path, &default_legacy_settings_paths())?;
-    let loaded_from_primary = source.as_ref().is_some_and(|(_, primary)| *primary);
-    let token_was_persisted = source
-        .as_ref()
-        .is_some_and(|(bytes, _)| has_saved_token(bytes));
-    let mut settings: AppSettings = source
-        .map(|(bytes, _)| serde_json::from_slice::<AppSettings>(&bytes).map_err(to_io_error))
-        .transpose()?
-        .unwrap_or_default();
-    let generated_token = settings.daemon_exposure.ensure_token();
-    if !loaded_from_primary || !token_was_persisted || generated_token {
-        write_json_atomically(&path, &settings)?;
-    }
-    Ok(settings)
-}
-
-/// Desktop state store: app files stay local, task data crosses RPC.
+/// One host's RPC-backed task store. It has no local persistence paths.
 pub struct StateStore {
-    path: PathBuf,
-    app_state_path: PathBuf,
-    app_settings_path: PathBuf,
-    legacy_settings_paths: Vec<PathBuf>,
     daemon: DaemonSupervisor,
     remote_default_cwd: Mutex<Option<PathBuf>>,
     host_home: Mutex<Option<PathBuf>>,
@@ -1122,39 +740,17 @@ pub struct StateStore {
     /// after a transient RPC failure must never turn the next ordinary save
     /// into a destructive replacement of the daemon database.
     task_state_loaded: AtomicBool,
-    settings_read_failed: AtomicBool,
     saves: saves::SaveQueue,
 }
 
 impl StateStore {
-    pub fn default_path() -> PathBuf {
-        if cfg!(debug_assertions) {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
-                .join("temp")
-                .join("app.db")
-        } else {
-            dirs::data_local_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join(DATA_DIRECTORY_NAME)
-                .join("app.db")
-        }
-    }
-
     pub fn remote(daemon: DaemonSupervisor) -> Self {
         Self {
-            app_state_path: default_app_state_path(),
-            app_settings_path: default_app_settings_path(),
-            legacy_settings_paths: default_legacy_settings_paths(),
-            path: Self::default_path(),
             saves: saves::SaveQueue::new(daemon.clone()),
             daemon,
             remote_default_cwd: Mutex::new(None),
             host_home: Mutex::new(None),
             task_state_loaded: AtomicBool::new(false),
-            settings_read_failed: AtomicBool::new(false),
         }
     }
 
@@ -1218,24 +814,6 @@ impl StateStore {
         }
     }
 
-    /// Preserve local chrome and selection while the external host is offline.
-    /// A placeholder must never create a project using the desktop's cwd.
-    pub fn external_startup(&self) -> PersistedState {
-        let mut state = PersistedState::empty();
-        match self.read_app_settings() {
-            Ok(Some(settings)) => state.apply_app_settings(settings),
-            Ok(None) => {}
-            Err(error) => {
-                self.settings_read_failed.store(true, Ordering::Release);
-                launcher_diagnostics::failed("settings.load_failed", &error);
-            }
-        }
-        if let Some(selection) = load_app_state(&self.app_state_path) {
-            state.apply_app_state(selection);
-        }
-        state
-    }
-
     pub fn load_or_fresh(&self) -> PersistedState {
         let mut state = match self.load().inspect_err(|error| {
             launcher_diagnostics::failed("state.load_fallback", error);
@@ -1244,11 +822,9 @@ impl StateStore {
                 self.task_state_loaded.store(true, Ordering::Release);
                 state
             }
-            Err(_) => {
-                // A failed catalog request must not reset the local listener
-                // token, window settings or preferences on the next save.
-                return self.external_startup();
-            }
+            // No project may be synthesized from the desktop's cwd while
+            // the host is unreachable. Keep saves fenced until catalog sync.
+            Err(_) => return PersistedState::empty(),
         };
         if state.projects.is_empty()
             && let Some(cwd) = self.remote_default_cwd.lock().clone()
@@ -1313,22 +889,7 @@ impl StateStore {
         let mut state = PersistedState::empty();
         state.projects = projects;
         state.sessions = sessions;
-        let app_settings_missing = !self.app_settings_path.is_file();
-        if let Some(settings) = self.read_app_settings()? {
-            state.apply_app_settings(settings);
-        }
-        let app_state = load_app_state(&self.app_state_path);
-        let app_state_missing = app_state.is_none();
-        if let Some(app_state) = app_state {
-            state.apply_app_state(app_state);
-        }
         state.migrate_loaded();
-        if app_settings_missing && let Err(error) = self.write_app_settings(&state.app_settings()) {
-            launcher_diagnostics::failed("settings.initialize_failed", &error);
-        }
-        if app_state_missing && let Err(error) = self.write_app_state(&state.app_state()) {
-            launcher_diagnostics::failed("state.initialize_failed", &error);
-        }
         Ok(state)
     }
 
@@ -1347,26 +908,6 @@ impl StateStore {
             }
         }
     }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn read_app_settings(&self) -> io::Result<Option<AppSettings>> {
-        let source =
-            read_app_settings_source(&self.app_settings_path, &self.legacy_settings_paths)?;
-        source
-            .map(|(bytes, _)| serde_json::from_slice(&bytes).map_err(to_io_error))
-            .transpose()
-    }
-
-    fn write_app_settings(&self, settings: &AppSettings) -> io::Result<()> {
-        write_json_atomically(&self.app_settings_path, settings)
-    }
-
-    fn write_app_state(&self, state: &AppState) -> io::Result<()> {
-        write_json_atomically(&self.app_state_path, state)
-    }
 }
 
 /// Fetches one daemon-owned session. Remote image materialization is kept
@@ -1376,8 +917,16 @@ pub fn hydrate_session(
     daemon: &DaemonSupervisor,
     session_id: Uuid,
 ) -> io::Result<Option<AgentSession>> {
-    match daemon
-        .client()
+    hydrate_session_from(&daemon.client(), session_id)
+}
+
+/// Use the exact connection that requested this view, even if a supervisor
+/// has since reconnected and installed a replacement.
+pub fn hydrate_session_from(
+    client: &crate::DaemonClient,
+    session_id: Uuid,
+) -> io::Result<Option<AgentSession>> {
+    match client
         .request(
             Uuid::nil(),
             Uuid::nil(),
@@ -1392,7 +941,7 @@ pub fn hydrate_session(
     }
 }
 
-fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
     write_json_if_current(path, value, || true)
 }
 
@@ -1425,6 +974,21 @@ fn write_json_if_current(
     Ok(())
 }
 
+/// Leave room inside GPUI's 200 ms shutdown timeout. Writers begin
+/// immediately and can finish even if the caller drops this future.
+fn with_quit_deadline(
+    saved: impl Future<Output = io::Result<()>>,
+) -> impl Future<Output = io::Result<()>> {
+    let deadline = smol::Timer::after(std::time::Duration::from_millis(150));
+    smol::future::race(saved, async move {
+        deadline.await;
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "desktop save not acknowledged before quit",
+        ))
+    })
+}
+
 fn restore_task_state_skeletons(sessions: &mut [AgentSession]) {
     for session in sessions {
         session.detail_loaded = false;
@@ -1434,39 +998,6 @@ fn restore_task_state_skeletons(sessions: &mut [AgentSession]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_editor_preference_is_ignored_and_dropped_on_save() {
-        let settings: AppSettings =
-            serde_json::from_str(r#"{"open_in_app":"zed","render_math":false}"#).unwrap();
-        assert!(!settings.render_math);
-        assert!(
-            serde_json::to_value(settings)
-                .unwrap()
-                .get("open_in_app")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn math_rendering_defaults_on_and_persists_as_an_app_preference() {
-        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(defaults.render_math);
-        let mut state = PersistedState::empty();
-        assert!(state.render_math);
-        state.render_math = false;
-        let settings = serde_json::to_value(state.app_settings()).unwrap();
-        assert_eq!(settings["render_math"], false);
-        assert!(
-            serde_json::to_value(state.app_state())
-                .unwrap()
-                .get("render_math")
-                .is_none()
-        );
-        let mut restored = PersistedState::empty();
-        restored.apply_app_settings(serde_json::from_value(settings).unwrap());
-        assert!(!restored.render_math);
-    }
 
     #[test]
     fn instance_binding_survives_restart_and_rejects_a_different_host() {
@@ -1487,48 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_settings_paths_are_build_specific() {
-        let app_settings_path = default_app_settings_path();
-        let legacy_settings_paths = default_legacy_settings_paths();
-
-        #[cfg(debug_assertions)]
-        {
-            let state_path = StateStore::default_path();
-            assert_eq!(app_settings_path, state_path.with_file_name("app.json"));
-            assert_eq!(
-                legacy_settings_paths,
-                [state_path.with_file_name("settings.json")]
-            );
-        }
-
-        #[cfg(not(debug_assertions))]
-        {
-            assert_eq!(
-                app_settings_path,
-                configuration_directory().join("app.json")
-            );
-            assert_eq!(
-                legacy_settings_paths,
-                [configuration_directory().join("settings.json")]
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_app_state_defaults_sidebar_presentation() {
-        let state: AppState = serde_json::from_str(r#"{"app_state_version":1}"#).unwrap();
-
-        assert_eq!(state.sidebar_grouping, SidebarGrouping::Updated);
-        assert_eq!(state.sidebar_ordering, SidebarOrdering::Newest);
-        assert!(
-            serde_json::to_value(state)
-                .unwrap()
-                .get("last_runtime_mode")
-                .is_none()
-        );
-    }
-
-    #[test]
     fn new_tasks_inherit_the_remembered_access_mode() {
         let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
         state.last_runtime_mode = RuntimeMode::Ask;
@@ -1536,12 +1025,37 @@ mod tests {
         let session = state.new_session(state.projects[0].id, ProviderKind::OpenCode);
 
         assert_eq!(session.runtime_mode, RuntimeMode::Ask);
-        assert!(
-            serde_json::to_value(state.app_state())
-                .unwrap()
-                .get("last_runtime_mode")
-                .is_none()
-        );
+    }
+
+    #[test]
+    fn host_state_contains_no_device_preferences_and_clears_removed_flags() {
+        let mut state = PersistedState::empty();
+        let mut settings = DaemonSettings::default();
+        settings
+            .extra
+            .insert("workspace_pins".into(), serde_json::json!(["repo"]));
+        let id = Uuid::new_v4();
+        settings
+            .extra
+            .insert("workspace_unread".into(), serde_json::json!([id]));
+        state.apply_daemon_settings(settings);
+        assert!(state.unread_sessions.contains(&id));
+        assert_eq!(state.pinned_repositories, [PathBuf::from("repo")]);
+        state.apply_daemon_settings(DaemonSettings::default());
+        assert!(state.unread_sessions.is_empty());
+        assert!(state.pinned_repositories.is_empty());
+        assert!(!state.update_workspace_flags());
+        let json = serde_json::to_value(state).unwrap();
+        for name in [
+            "theme",
+            "language",
+            "window_state",
+            "sidebar_width",
+            "daemon_exposure",
+            "favorite_models",
+        ] {
+            assert!(json.get(name).is_none());
+        }
     }
 
     #[test]
@@ -1587,6 +1101,16 @@ pub fn read_remote_reference(
     daemon_path: Option<&Path>,
     daemon: &DaemonSupervisor,
 ) -> Option<Vec<u8>> {
+    read_remote_reference_from(reference, daemon_path, &daemon.client())
+}
+
+/// A view that caches the result binds both its fetch and its receipt to
+/// one authenticated socket, even if its supervisor reconnects mid-read.
+pub fn read_remote_reference_from(
+    reference: &str,
+    daemon_path: Option<&Path>,
+    client: &crate::DaemonClient,
+) -> Option<Vec<u8>> {
     let command = if launcher_protocol::blob::is_reference(reference) {
         Command::ReadBlob {
             reference: reference.to_owned(),
@@ -1600,8 +1124,7 @@ pub fn read_remote_reference(
     } else {
         return None;
     };
-    let Ok(ResponsePayload::BlobData { bytes }) =
-        daemon.client().request(Uuid::nil(), Uuid::nil(), command)
+    let Ok(ResponsePayload::BlobData { bytes }) = client.request(Uuid::nil(), Uuid::nil(), command)
     else {
         return None;
     };

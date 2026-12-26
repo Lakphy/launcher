@@ -39,7 +39,7 @@ fn status_icon_button(
 impl TerminalView {
     pub(super) fn render_status_bar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::current(cx);
-        let short_id = &self.terminal_id.simple().to_string()[..8];
+        let short_id = &self.target.id.terminal.simple().to_string()[..8];
         let (status_color, label) = match self.status {
             Status::Connecting => (theme.text_tertiary, tr!("terminal.starting")),
             Status::Reconnecting => (theme.warning, tr!("right_panel.terminal_reconnecting")),
@@ -257,7 +257,10 @@ impl TerminalView {
                         .tab_stop(true)
                         .tooltip(tr!("web.terminal_terminate"))
                         .on_activation(cx, |this, window, cx| {
-                            let terminal_id = this.terminal_id;
+                            let terminal_id = this.daemon_terminal_id();
+                            let Some(origin) = this.source().cloned() else {
+                                return;
+                            };
                             let decision = window.prompt(
                                 gpui::PromptLevel::Warning,
                                 &tr!("web.terminal_terminate_confirm"),
@@ -271,7 +274,12 @@ impl TerminalView {
                             cx.spawn(async move |weak, cx| {
                                 if decision.await == Ok(1) {
                                     let _ = weak.update(cx, |this, cx| {
-                                        if this.terminal_id == terminal_id {
+                                        if this.daemon_terminal_id() == terminal_id
+                                            && !origin.is_disconnected()
+                                            && this.source().is_some_and(|client| {
+                                                origin.same_connection(client)
+                                            })
+                                        {
                                             this.send(Action::Terminate, cx)
                                         }
                                     });

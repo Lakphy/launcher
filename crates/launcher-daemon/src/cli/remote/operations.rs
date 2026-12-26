@@ -1,7 +1,11 @@
 //! Management v1 commands always operate on an authenticated, pinned remote.
 use super::*;
+use launcher_client::profiles::{RemoteProfile, read_private};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::IsTerminal, process::ExitCode, time::Instant};
+use std::{fs::File, io::Write, path::Path};
+use uuid::Uuid;
 
 #[derive(Default)]
 struct Options<'a>(HashMap<&'a str, &'a str>);
@@ -79,7 +83,7 @@ fn write_new(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 struct Remote {
-    profile: Profile,
+    profile: SavedRemote,
     instance: Uuid,
     token: String,
 }
@@ -226,6 +230,63 @@ impl Remote {
     }
 }
 
+fn review_or_resolve(command: &str, name: &str, opt: Options<'_>) -> Result<Value> {
+    use launcher_client::Command;
+    let session = opt.id("--session-id")?.unwrap_or_default();
+    let command = if command == "review" {
+        opt.only(&["--session-id"])?;
+        Command::ReviewOperations
+    } else {
+        opt.only(&["--session-id", "--operation-id", "--revision", "--yes"])?;
+        ensure!(
+            opt.has("--yes") && !session.is_nil(),
+            "resolution requires --session-id and --yes after manual review"
+        );
+        Command::ResolveOperation {
+            operation_id: opt
+                .id("--operation-id")?
+                .context("--operation-id required")?,
+            expected_revision: opt.get("--revision")?.parse().context("invalid revision")?,
+        }
+    };
+    // These commands touch the worker's database. Include the store pin
+    // learned by the desktop even for legacy CLI files without a storeId.
+    let profile = RemoteProfile::named(name)?;
+    let instance = profile.instance_id.context(ProbeError::NotManaged)?;
+    let token = profile.secret()?;
+    let status = management::status(
+        &profile.address,
+        &token,
+        Some(instance),
+        Duration::from_secs(5),
+    )?;
+    let client = DaemonClient::connect_with_pins(
+        &profile.address,
+        token,
+        Vec::new(),
+        Some(instance),
+        profile.store_id,
+    )
+    .map_err(|err| {
+        err.downcast::<ProbeError>()
+            .unwrap_or(ProbeError::Connection)
+    })?;
+    let info = client.daemon_info();
+    ensure!(
+        info.epoch.is_some()
+            && status.epoch == info.epoch
+            && info.capabilities.iter().any(|s| s == "operationReview"),
+        ProbeError::Protocol
+    );
+    // Persist or recheck the binding before issuing any business request.
+    profile.bind(status.instance_id, info.store_id)?;
+    let response = client.request(session, Uuid::new_v4(), command);
+    let mut result = serde_json::to_value(response?)?;
+    result["schema"] = json!(1);
+    result["instanceId"] = json!(instance);
+    Ok(result)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Invitation {
@@ -234,8 +295,11 @@ struct Invitation {
     code: String,
 }
 fn run_command(command: &str, name: &str, opt: Options<'_>, output_json: bool) -> Result<Value> {
-    let path = profile_path(name)?;
+    if matches!(command, "review" | "resolve") {
+        return review_or_resolve(command, name, opt);
+    }
     if command == "pair" {
+        let path = profile_path(name)?;
         opt.only(&["--invite-file", "--token-file"])?;
         ensure!(!path.try_exists()?, "remote name already exists");
         let invite: Invitation =
@@ -253,18 +317,17 @@ fn run_command(command: &str, name: &str, opt: Options<'_>, output_json: bool) -
             Duration::from_secs(10),
         )?;
         if result["deviceId"].is_string() {
-            Profile {
+            SavedRemote {
                 address: invite.address,
                 instance_id: Some(invite.instance_id),
+                store_id: None,
                 token_file: Some(token_file),
             }
-            .save(name, &path, &credential)?;
+            .save(name, &credential)?;
         }
         return Ok(result);
     }
-    let profile: Profile =
-        serde_json::from_slice(&read_private(&path)?).context("invalid saved remote")?;
-    DaemonClient::validate_address(&profile.address)?;
+    let profile = SavedRemote::load(name)?;
     let mut remote = Remote {
         instance: profile.instance_id.context(ProbeError::NotManaged)?,
         token: profile.secret(name)?,
@@ -293,57 +356,6 @@ fn run_command(command: &str, name: &str, opt: Options<'_>, output_json: bool) -
             write_new(file, &serde_json::to_vec(&invite)?)?;
             remote.call(json!({"type":"createInvite","code":invite.code}))?
         }
-        "review" | "resolve" => {
-            use launcher_client::Command;
-            let session = opt.id("--session-id")?.unwrap_or_default();
-            let command = if command == "review" {
-                opt.only(&["--session-id"])?;
-                Command::ReviewOperations
-            } else {
-                opt.only(&["--session-id", "--operation-id", "--revision", "--yes"])?;
-                ensure!(
-                    opt.has("--yes") && !session.is_nil(),
-                    "resolution requires --session-id and --yes after manual review"
-                );
-                Command::ResolveOperation {
-                    operation_id: opt
-                        .id("--operation-id")?
-                        .context("--operation-id required")?,
-                    expected_revision: opt
-                        .get("--revision")?
-                        .parse()
-                        .context("invalid revision")?,
-                }
-            };
-            let status = management::status(
-                &remote.profile.address,
-                &remote.token,
-                Some(remote.instance),
-                Duration::from_secs(5),
-            )?;
-            let client = DaemonClient::connect_pinned(
-                &remote.profile.address,
-                remote.token,
-                Vec::new(),
-                Some(remote.instance),
-            )
-            .map_err(|err| {
-                err.downcast::<ProbeError>()
-                    .unwrap_or(ProbeError::Connection)
-            })?;
-            let info = client.daemon_info();
-            ensure!(
-                info.epoch.is_some()
-                    && status.epoch == info.epoch
-                    && info.capabilities.iter().any(|s| s == "operationReview"),
-                ProbeError::Protocol
-            );
-            let response = client.request(session, Uuid::new_v4(), command);
-            let mut result = serde_json::to_value(response?)?;
-            result["schema"] = json!(1);
-            result["instanceId"] = json!(remote.instance);
-            result
-        }
         "devices" => {
             opt.only(&[])?;
             remote.call(json!({"type":"listDevices"}))?
@@ -362,7 +374,7 @@ fn run_command(command: &str, name: &str, opt: Options<'_>, output_json: bool) -
             let result = remote.call(json!({"type":"rotateToken","credential":credential}))?;
             if result["rotated"] == true {
                 remote.profile.token_file = Some(file);
-                remote.profile.save(name, &path, &credential)?;
+                remote.profile.save(name, &credential)?;
             }
             result
         }

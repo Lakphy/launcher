@@ -4,34 +4,67 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, anyhow, bail};
 
-pub fn start_process(token: Option<String>) -> anyhow::Result<launcher_client::DaemonSupervisor> {
-    let address = std::env::var(launcher_client::DAEMON_ADDRESS_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let token = token.filter(|value| !value.is_empty());
-    match (address, token) {
-        (Some(address), Some(token)) => {
-            return launcher_client::DaemonSupervisor::connect_in_background(address.trim(), token);
+use launcher_client::{
+    DaemonSupervisor,
+    profiles::{RemoteProfile, ServerKey},
+};
+
+/// Compatibility entry point for callers that only need one supervisor.
+pub fn start_process(token: Option<String>) -> anyhow::Result<DaemonSupervisor> {
+    ServerTarget::from_environment(token)?.start()
+}
+
+/// Resolve identity before starting a worker so a second open can reuse it.
+pub(crate) enum ServerTarget {
+    Local,
+    Remote(RemoteProfile),
+}
+
+impl ServerTarget {
+    pub(crate) fn from_environment(token: Option<String>) -> anyhow::Result<Self> {
+        let address = std::env::var(launcher_client::DAEMON_ADDRESS_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let token = token.filter(|value| !value.is_empty());
+        match (address, token) {
+            (Some(address), Some(token)) => {
+                let profile = RemoteProfile::environment(address.trim(), token)?;
+                return Ok(Self::Remote(profile));
+            }
+            (Some(_), None) => bail!(
+                "{} is set but {} is missing",
+                launcher_client::DAEMON_ADDRESS_ENV,
+                launcher_client::DAEMON_TOKEN_ENV
+            ),
+            (None, Some(_)) => bail!(
+                "{} is set but {} is missing",
+                launcher_client::DAEMON_TOKEN_ENV,
+                launcher_client::DAEMON_ADDRESS_ENV
+            ),
+            (None, None) => Ok(Self::Local),
         }
-        (Some(_), None) => bail!(
-            "{} is set but {} is missing",
-            launcher_client::DAEMON_ADDRESS_ENV,
-            launcher_client::DAEMON_TOKEN_ENV
-        ),
-        (None, Some(_)) => bail!(
-            "{} is set but {} is missing",
-            launcher_client::DAEMON_TOKEN_ENV,
-            launcher_client::DAEMON_ADDRESS_ENV
-        ),
-        (None, None) => {}
     }
-    let app_settings = launcher_client::persistence::load_or_create_app_settings()
-        .context("could not load desktop daemon settings")?;
-    launcher_client::DaemonSupervisor::spawn_configured(
-        &daemon_executable_path()?,
-        cfg!(debug_assertions),
-        app_settings.daemon_exposure,
-    )
+
+    pub(crate) fn key(&self) -> ServerKey {
+        match self {
+            Self::Local => ServerKey::LOCAL,
+            Self::Remote(profile) => profile.key,
+        }
+    }
+
+    pub(crate) fn start(self) -> anyhow::Result<DaemonSupervisor> {
+        if let Self::Remote(profile) = self {
+            return DaemonSupervisor::connect_profile_in_background(profile);
+        }
+        let app_settings = launcher_client::persistence::load_or_create_app_settings()
+            .context("could not load desktop daemon settings")?;
+        let supervisor = DaemonSupervisor::spawn_configured(
+            &daemon_executable_path()?,
+            cfg!(debug_assertions),
+            app_settings.daemon_exposure,
+        )?;
+        Ok(supervisor)
+    }
 }
 
 /// Resolve the local host name once during app construction. Settings can

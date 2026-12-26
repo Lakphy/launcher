@@ -22,12 +22,23 @@ fn review_discard_scope(source: ReviewDiffSource) -> Option<launcher_client::Dis
 impl Launcher {
     fn review_checkout(&self) -> Option<(&Path, &str)> {
         let target = &self.right_panel_diff_target;
-        self.repository_card
+        if target.server != Some(self.server.key()) {
+            return None;
+        }
+        self.server
+            .git
+            .repositories
             .review_checkout(&target.workspace, target.repository.as_deref())
     }
 
-    fn current_review_action(&self, generation: u64, root: &Path) -> bool {
-        self.right_panel_diff_generation == generation
+    fn current_review_action(
+        &self,
+        server: launcher_client::profiles::ServerKey,
+        generation: u64,
+        root: &Path,
+    ) -> bool {
+        self.server.key() == server
+            && self.right_panel_diff_generation == generation
             && self.active_right_panel_surface() == Some(&RightPanelSurface::Diff)
             && self.review_workspace().as_ref() == Some(&self.right_panel_diff_target.workspace)
             && self
@@ -42,9 +53,10 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let (root, label) = self.review_checkout()?;
+        let server = self.server.key();
         let generation = self.right_panel_diff_generation;
         let theme = Theme::current(cx);
-        let disabled = self.commit_operation.is_some() || self.repository_busy(root);
+        let disabled = self.server.git.commit_operation.is_some() || self.repository_busy(root);
         let discard_scope = review_discard_scope(self.right_panel_diff_target.source);
         let has_files = self
             .right_panel_diff_snapshot
@@ -87,7 +99,7 @@ impl Launcher {
             })
             .when(!compact, |el| el.child(tr!("diff.discard_all")))
             .on_activation(cx, move |this, window, cx| {
-                if !discard_disabled && this.current_review_action(generation, &root) {
+                if !discard_disabled && this.current_review_action(server, generation, &root) {
                     this.confirm_discard_repository_changes(
                         this.right_panel_diff_target.workspace.clone(),
                         root.clone(),
@@ -140,7 +152,9 @@ impl Launcher {
                                 .child(icon(glyph, 14.0, ink))
                                 .when(!compact, |el| el.child(text))
                                 .on_activation(cx, move |this, window, cx| {
-                                    if !disabled && this.current_review_action(generation, &root) {
+                                    if !disabled
+                                        && this.current_review_action(server, generation, &root)
+                                    {
                                         this.open_review_commit_dialog(
                                             this.right_panel_diff_target.workspace.clone(),
                                             root.clone(),
@@ -169,6 +183,7 @@ impl Launcher {
         }
         let (root, label) = self.review_checkout()?;
         let theme = Theme::current(cx);
+        let server = self.server.key();
         let generation = self.right_panel_diff_generation;
         let disabled = self.right_panel_diff_loading
             || self.right_panel_diff_error.is_some()
@@ -227,7 +242,7 @@ impl Launcher {
             .on_activation(cx, move |this, window, cx| {
                 if disabled
                     || this.right_panel_diff_error.is_some()
-                    || !this.current_review_action(generation, &root)
+                    || !this.current_review_action(server, generation, &root)
                 {
                     return;
                 }
@@ -302,7 +317,7 @@ impl Launcher {
             .on_activation(cx, move |this, window, cx| {
                 if disabled
                     || this.right_panel_diff_error.is_some()
-                    || !this.current_review_action(generation, &root)
+                    || !this.current_review_action(server, generation, &root)
                 {
                     return;
                 }

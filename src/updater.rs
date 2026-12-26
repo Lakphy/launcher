@@ -45,7 +45,7 @@ pub enum UpdaterEvent {
     /// The Linux handoff helper has validated its inputs and is waiting for
     /// the desktop process to finish its normal asynchronous quit handlers.
     #[cfg(target_os = "linux")]
-    QuitAndInstall,
+    QuitAndInstall(std::sync::mpsc::Sender<bool>),
 }
 
 #[cfg(target_os = "macos")]

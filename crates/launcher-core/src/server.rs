@@ -113,6 +113,11 @@ impl Drop for ActiveConnections {
 pub trait Backend: Send + Sync + 'static {
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload>;
 
+    /// Stable across worker restarts for backends with a persistent task database.
+    fn store_id(&self) -> Option<Uuid> {
+        None
+    }
+
     /// The built-in backend switches the replay journal under its session
     /// gate. Other backends may emit immediately from handle(Start).
     fn computer_host(&self) -> Option<Uuid> {
@@ -789,6 +794,7 @@ impl From<&AgentSession> for SessionCatalogEntry {
 }
 
 struct Hub {
+    store_id: Option<Uuid>,
     previews: Option<preview::Service>,
     computer_host: Option<Uuid>,
     epoch: Uuid,
@@ -800,6 +806,7 @@ struct Hub {
 impl Default for Hub {
     fn default() -> Self {
         Self {
+            store_id: None,
             epoch: Uuid::new_v4(),
             previews: None,
             computer_host: None,
@@ -1209,6 +1216,7 @@ pub fn serve(
     let listener =
         smol::Async::new(listener).context("could not configure launcher-daemon listener")?;
     let hub = Arc::new(Hub {
+        store_id: backend.store_id(),
         previews: preview::Service::configured(
             listener.get_ref().local_addr()?.port(),
             shutdown.clone(),
@@ -1403,6 +1411,7 @@ fn handle_connection(
         resume_pages,
         probe_only,
         expected_instance_id,
+        expected_store_id,
         supports_resync,
         supports_chunks,
         supports_provider_receipts,
@@ -1448,7 +1457,9 @@ fn handle_connection(
     failure.operation = Some("resume");
     let identity = options.identity.as_ref();
     let instance_id = identity.and_then(|info| info.instance_id);
-    if expected_instance_id.is_some() && expected_instance_id != instance_id {
+    if (expected_instance_id.is_some() && expected_instance_id != instance_id)
+        || (expected_store_id.is_some() && expected_store_id != hub.store_id)
+    {
         Diagnostic::new("connection.instance_mismatch").warn();
         write_json(
             &mut socket,
@@ -1488,6 +1499,7 @@ fn handle_connection(
         &mut socket,
         &ServerMessage::Hello {
             instance_id,
+            store_id: hub.store_id,
             protocol_version: PROTOCOL_VERSION,
             daemon_version: version.clone().unwrap_or_else(|| "unknown".into()),
             release_version: version,
@@ -2340,10 +2352,15 @@ mod tests {
 
     #[derive(Default)]
     struct TestBackend {
+        store_id: Option<Uuid>,
         runtimes: Mutex<HashMap<Uuid, Uuid>>,
     }
 
     impl Backend for TestBackend {
+        fn store_id(&self) -> Option<Uuid> {
+            self.store_id
+        }
+
         fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
             let session_id = request.session_id;
             let runtime_id = request.runtime_id;
@@ -2506,6 +2523,7 @@ mod tests {
                     probe_only: None,
                     supports_resync: None,
                     expected_instance_id: None,
+                    expected_store_id: None,
                     supports_chunks: None,
                     supports_provider_receipts: None,
                     supports_daemon_runtime: None,
@@ -3054,6 +3072,7 @@ mod tests {
                 probe_only: None,
                 supports_resync: None,
                 expected_instance_id: None,
+                expected_store_id: None,
                 supports_chunks: None,
                 supports_provider_receipts: None,
                 supports_daemon_runtime: None,
@@ -3510,7 +3529,13 @@ mod tests {
         // newly freed ephemeral port and make this test fail with AddrInUse.
         let replacement_listener = listener.try_clone().unwrap();
         let address = listener.local_addr().unwrap();
-        let backend = Arc::new(TestBackend::default());
+        // Two listener epochs share the same backend. Advertise its identity
+        // so the supervisor can distinguish this restart from a new database.
+        let store_id = Uuid::new_v4();
+        let backend = Arc::new(TestBackend {
+            store_id: Some(store_id),
+            ..TestBackend::default()
+        });
         let first_shutdown = Arc::new(AtomicBool::new(false));
         let first_server = {
             let backend = backend.clone();
@@ -3575,6 +3600,9 @@ mod tests {
 
         let replacement = clients.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!initial.same_connection(&replacement));
+        assert_ne!(initial.daemon_info().epoch, replacement.daemon_info().epoch);
+        assert_eq!(initial.daemon_info().store_id, Some(store_id));
+        assert_eq!(replacement.daemon_info().store_id, Some(store_id));
         assert!(matches!(
             replacement
                 .request(session_id, Uuid::nil(), Command::AttachSession)

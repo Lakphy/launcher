@@ -231,6 +231,7 @@ fn resume_with_400_historical_cursors() -> Result<()> {
             probe_only: None,
             supports_resync: None,
             expected_instance_id: None,
+            expected_store_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
             supports_daemon_runtime: None,

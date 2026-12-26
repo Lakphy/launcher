@@ -241,7 +241,7 @@ fn commit_failure(
 pub(super) struct CommitOperationState {
     id: Uuid,
     target: CommitTarget,
-    lock_root: PathBuf,
+    pub(super) lock_root: PathBuf,
     pending: CommitPending,
 }
 
@@ -263,10 +263,11 @@ fn commit_pending_status_label(pending: CommitPending) -> String {
 }
 
 pub(super) struct CommitDialogState {
+    source: server::Connection,
     workspace_client: WorkspaceClient,
     id: Uuid,
-    /// Background validation may finish after the user dismisses the dialog.
-    lifetime: Arc<()>,
+    /// Background validation may outlive the dialog or its connection.
+    lifetime: Option<Arc<()>>,
     target: CommitTarget,
     /// The task may be a subdirectory of the checkout. Capture its actual
     /// root for the header and operation lock without changing the Git cwd.
@@ -317,13 +318,17 @@ impl CommitDialogState {
 
 impl Launcher {
     pub(super) fn commit_operation_status_label(&self) -> Option<String> {
-        self.commit_operation
+        self.server
+            .git
+            .commit_operation
             .as_ref()
             .map(CommitOperationState::status_label)
     }
 
     pub(super) fn pending_commit_repository(&self) -> Option<&Path> {
-        self.commit_operation
+        self.server
+            .git
+            .commit_operation
             .as_ref()
             .map(|operation| operation.lock_root.as_path())
     }
@@ -335,7 +340,9 @@ impl Launcher {
             && let Some(root) = self.active_review_repository()
         {
             return self.selected_workspace_path().is_some_and(|path| {
-                self.repository_card
+                self.server
+                    .git
+                    .repositories
                     .review_checkout(path, Some(root))
                     .is_some()
             });
@@ -391,7 +398,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.commit_operation.is_some()
+        if self.server.git.commit_operation.is_some()
             || self.commit_dialog.is_some()
             || self.repository_busy(target.root())
         {
@@ -409,6 +416,8 @@ impl Launcher {
         });
         let checkout = self.repository_root(target.root()).to_owned();
         let cached_branch = self
+            .server
+            .git
             .visible_branch_snapshot
             .as_ref()
             .filter(|(path, snapshot)| path == &target.workspace && snapshot.repository == checkout)
@@ -417,7 +426,9 @@ impl Launcher {
             branch: cached_branch
                 .and_then(|snapshot| snapshot.display_branch())
                 .or_else(|| {
-                    self.repository_card
+                    self.server
+                        .git
+                        .repositories
                         .checkout_branch(&target.workspace, &checkout)
                 })
                 .unwrap_or("HEAD")
@@ -443,11 +454,16 @@ impl Launcher {
             message.read(cx).focus()
         };
         let id = Uuid::new_v4();
-        let workspace_client = WorkspaceClient::supervised(&self.daemon);
+        let Some((source, workspace_client)) = self.server.workspace_client() else {
+            self.show_warning_toast(tr!("repositories.unavailable"));
+            cx.notify();
+            return;
+        };
         self.commit_dialog = Some(CommitDialogState {
+            source: source.clone(),
             workspace_client: workspace_client.clone(),
             id,
-            lifetime: Arc::new(()),
+            lifetime: Some(Arc::new(())),
             target: target.clone(),
             checkout,
             invocation,
@@ -474,6 +490,14 @@ impl Launcher {
                 .spawn(async move { target.read_snapshot(&workspace_client) })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
+                if !launcher.server.accepts(&source) {
+                    if launcher.server.key() == source.key()
+                        && launcher.commit_dialog.as_ref().is_some_and(|d| d.id == id)
+                    {
+                        launcher.invalidate_commit_dialog(cx);
+                    }
+                    return;
+                }
                 let Some(dialog) = launcher
                     .commit_dialog
                     .as_mut()
@@ -492,16 +516,42 @@ impl Launcher {
         .detach();
     }
 
+    /// Let the user copy a draft after reconnecting. The old confirmation
+    /// can no longer authorize a write, including one waiting for validation.
+    pub(super) fn invalidate_commit_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.commit_dialog.as_mut() else {
+            return;
+        };
+        dialog.lifetime = None;
+        dialog.snapshot_loading = false;
+        dialog.snapshot = CommitSnapshot {
+            branch: std::mem::take(&mut dialog.snapshot.branch),
+            ..Default::default()
+        };
+        dialog.error = Some(tr!("commit.target_changed"));
+        dialog
+            .message
+            .update(cx, |input, _| input.set_read_only(false));
+        cx.notify();
+    }
+
     pub(super) fn dismiss_commit_dialog(&mut self) -> bool {
         let Some(dialog) = self.commit_dialog.take() else {
             return false;
         };
         // Generation is read-only. Closing the dialog withdraws permission to
         // start the write, but an already-issued Git operation must finish.
-        if self.commit_operation.as_ref().is_some_and(|operation| {
-            operation.id == dialog.id && matches!(operation.pending, CommitPending::Generating(_))
-        }) {
-            self.commit_operation = None;
+        if self
+            .server
+            .git
+            .commit_operation
+            .as_ref()
+            .is_some_and(|operation| {
+                operation.id == dialog.id
+                    && matches!(operation.pending, CommitPending::Generating(_))
+            })
+        {
+            self.server.git.commit_operation = None;
         }
         true
     }
@@ -516,13 +566,13 @@ impl Launcher {
     }
 
     fn set_include_unstaged(&mut self, checked: bool, cx: &mut Context<Self>) {
-        if self.commit_operation.is_some() {
+        if self.server.git.commit_operation.is_some() {
             return;
         }
         let Some(dialog) = self.commit_dialog.as_mut() else {
             return;
         };
-        if dialog.target.repository.is_some() || dialog.push_only {
+        if dialog.lifetime.is_none() || dialog.target.repository.is_some() || dialog.push_only {
             return;
         }
         dialog.include_unstaged = checked;
@@ -536,15 +586,14 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.commit_operation.is_some() {
+        if self.server.git.commit_operation.is_some() {
             return;
         }
         let Some(dialog) = self.commit_dialog.as_ref() else {
             return;
         };
-        let source = dialog.workspace_client.connection();
-        if source.is_disconnected()
-            || !source.same_connection(&self.daemon.client())
+        if dialog.lifetime.is_none()
+            || !self.server.accepts(&dialog.source)
             || self.selected_workspace_path() != Some(dialog.target.workspace.as_path())
         {
             self.show_warning_toast(tr!("commit.target_changed"));
@@ -553,7 +602,9 @@ impl Launcher {
         if dialog.snapshot.revision.is_none()
             || (action != CommitAction::Push
                 && dialog.include_unstaged
-                && !source
+                && !dialog
+                    .source
+                    .client
                     .daemon_info()
                     .capabilities
                     .iter()
@@ -580,30 +631,39 @@ impl Launcher {
         let target = dialog.target.clone();
         let lock_root = dialog.checkout.clone();
         let include_unstaged = dialog.include_unstaged;
-        let invocation = dialog.invocation.clone();
         let message = dialog.message.read(cx).content().trim().to_owned();
         let window_handle = window.window_handle();
-
-        if action != CommitAction::Push && message.is_empty() {
-            let Some(invocation) = invocation else {
+        let generate = if action != CommitAction::Push && message.is_empty() {
+            let Some(invocation) = dialog.invocation.clone() else {
                 if let Some(dialog) = self.commit_dialog.as_mut() {
                     dialog.error = Some(tr!("commit.agent_unavailable"));
                 }
                 cx.notify();
                 return;
             };
-            if let Some(dialog) = self.commit_dialog.as_mut() {
-                dialog.error = None;
-                dialog
-                    .message
-                    .update(cx, |message, _| message.set_read_only(true));
-            }
-            self.commit_operation = Some(CommitOperationState {
-                id,
-                target: target.clone(),
-                lock_root,
-                pending: CommitPending::Generating(action),
-            });
+            Some(invocation)
+        } else {
+            None
+        };
+
+        if let Some(dialog) = self.commit_dialog.as_mut() {
+            dialog.error = None;
+            dialog
+                .message
+                .update(cx, |message, _| message.set_read_only(true));
+        }
+        self.server.note_write();
+        self.server.git.commit_operation = Some(CommitOperationState {
+            id,
+            target: target.clone(),
+            lock_root,
+            pending: if generate.is_some() {
+                CommitPending::Generating(action)
+            } else {
+                CommitPending::Git(action)
+            },
+        });
+        if let Some(invocation) = generate {
             self.spawn_commit_message_generation(
                 id,
                 action,
@@ -613,32 +673,51 @@ impl Launcher {
                 window_handle,
                 cx,
             );
-            cx.notify();
-            return;
+        } else {
+            self.spawn_git_action(
+                id,
+                action,
+                target,
+                message,
+                include_unstaged,
+                window_handle,
+                cx,
+            );
         }
-
-        if let Some(dialog) = self.commit_dialog.as_mut() {
-            dialog.error = None;
-            dialog
-                .message
-                .update(cx, |message, _| message.set_read_only(true));
-        }
-        self.commit_operation = Some(CommitOperationState {
-            id,
-            target: target.clone(),
-            lock_root,
-            pending: CommitPending::Git(action),
-        });
-        self.spawn_git_action(
-            id,
-            action,
-            target,
-            message,
-            include_unstaged,
-            window_handle,
-            cx,
-        );
         cx.notify();
+    }
+
+    /// A disconnect may end an operation before the next catalog arrives.
+    /// Retire only this dialog's reservation, without publishing a stale
+    /// result or letting a generated message start a write on another host.
+    fn accept_commit_result(
+        &mut self,
+        source: &server::Connection,
+        id: Uuid,
+        target: &CommitTarget,
+        pending: CommitPending,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.server.key() != source.key()
+            || !self
+                .server
+                .git
+                .commit_operation
+                .as_ref()
+                .is_some_and(|operation| {
+                    operation.id == id
+                        && &operation.target == target
+                        && operation.pending == pending
+                })
+        {
+            return false;
+        }
+        if self.server.accepts(source) {
+            return true;
+        }
+        self.server.git.commit_operation = None;
+        self.invalidate_commit_dialog(cx);
+        false
     }
 
     fn spawn_commit_message_generation(
@@ -652,9 +731,10 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let Some(dialog) = self.commit_dialog.as_ref().filter(|d| d.id == id) else {
-            self.commit_operation = None;
+            self.server.git.commit_operation = None;
             return;
         };
+        let source = dialog.source.clone();
         let workspace_client = dialog.workspace_client.clone();
         cx.spawn(async move |launcher, cx| {
             let operation = target.generate(include_unstaged, invocation);
@@ -672,17 +752,18 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                let current = launcher.commit_operation.as_ref().is_some_and(|operation| {
-                    operation.id == id
-                        && operation.target == target
-                        && operation.pending == CommitPending::Generating(action)
-                });
-                if !current {
+                if !launcher.accept_commit_result(
+                    &source,
+                    id,
+                    &target,
+                    CommitPending::Generating(action),
+                    cx,
+                ) {
                     return;
                 }
                 match result {
                     Ok(message) => {
-                        if let Some(operation) = launcher.commit_operation.as_mut() {
+                        if let Some(operation) = launcher.server.git.commit_operation.as_mut() {
                             operation.pending = CommitPending::Git(action);
                         }
                         if let Some(dialog) = launcher
@@ -705,7 +786,7 @@ impl Launcher {
                         );
                     }
                     Err(error) => {
-                        launcher.commit_operation = None;
+                        launcher.server.git.commit_operation = None;
                         if let Some(dialog) = launcher
                             .commit_dialog
                             .as_mut()
@@ -737,20 +818,21 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let Some(dialog) = self.commit_dialog.as_ref().filter(|dialog| dialog.id == id) else {
-            self.commit_operation = None;
+            self.server.git.commit_operation = None;
             return;
         };
         let confirmed = dialog.snapshot.clone();
-        let lifetime = Arc::downgrade(&dialog.lifetime);
+        let Some(lifetime) = dialog.lifetime.as_ref().map(Arc::downgrade) else {
+            self.server.git.commit_operation = None;
+            return;
+        };
+        let source = dialog.source.clone();
         let workspace_client = dialog.workspace_client.clone();
-        if workspace_client.connection().is_disconnected()
-            || !workspace_client
-                .connection()
-                .same_connection(&self.daemon.client())
+        if !self.server.accepts(&source)
             || self.selected_workspace_path() != Some(target.workspace.as_path())
         {
-            self.commit_operation = None;
-            self.show_warning_toast(tr!("commit.target_changed"));
+            self.server.git.commit_operation = None;
+            self.invalidate_commit_dialog(cx);
             return;
         }
         cx.spawn(async move |launcher, cx| {
@@ -808,15 +890,10 @@ impl Launcher {
                 })
                 .await;
             let focus = launcher.update(cx, |launcher, cx| {
-                let current = launcher.commit_operation.as_ref().is_some_and(|operation| {
-                    operation.id == id
-                        && operation.target == target
-                        && operation.pending == CommitPending::Git(action)
-                });
-                if !current {
+                if !launcher.accept_commit_result(&source, id, &target, CommitPending::Git(action), cx) {
                     return None;
                 }
-                launcher.commit_operation = None;
+                launcher.server.git.commit_operation = None;
                 let Some(result) = result else {
                     cx.notify();
                     return None;
@@ -887,6 +964,9 @@ impl Launcher {
 
     pub(super) fn render_commit_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.commit_dialog.as_ref()?;
+        if dialog.source.key() != self.server.key() {
+            return None;
+        }
         let theme = Theme::current(cx);
         let branch = dialog.snapshot.branch.clone();
         let push_only = dialog.push_only;
@@ -896,13 +976,15 @@ impl Launcher {
         let message = dialog.message.clone();
         let include_unstaged = dialog.include_unstaged;
         let pending = self
+            .server
+            .git
             .commit_operation
             .as_ref()
             .filter(|operation| operation.id == dialog.id)
             .map(|operation| operation.pending);
-        let include_enabled = pending.is_none();
+        let include_enabled = pending.is_none() && dialog.lifetime.is_some();
         let (additions, deletions) = dialog.displayed_counts();
-        let ready = !busy && pending.is_none();
+        let ready = !busy && pending.is_none() && dialog.lifetime.is_some();
         let destination = dialog.snapshot.push_destination.as_deref();
         let can_commit = ready && dialog.can_commit();
         let can_push = ready && dialog.can_push();
@@ -1341,6 +1423,30 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_click(counts, gpui::Modifiers::none());
         cx.read_entity(&harness, |state, _| assert_eq!(state.changes.len(), 4));
+    }
+
+    #[test]
+    fn a_pending_commit_only_reserves_its_own_servers_checkout() {
+        let root = PathBuf::from("workspace");
+        let child = root.join("child");
+        let mut a = git_scope::GitScope::default();
+        let b = git_scope::GitScope::default();
+        a.commit_operation = Some(CommitOperationState {
+            id: Uuid::new_v4(),
+            target: CommitTarget {
+                workspace: root.clone(),
+                repository: Some(child.clone()),
+            },
+            lock_root: child.clone(),
+            pending: CommitPending::Generating(CommitAction::Commit),
+        });
+        assert!(a.busy() && a.repository_busy(&child));
+        assert!(!a.repository_busy(&root));
+        assert!(!b.busy() && !b.repository_busy(&child));
+        a.commit_operation.as_mut().unwrap().pending = CommitPending::Git(CommitAction::Commit);
+        assert!(a.busy() && a.repository_busy(&child));
+        a.commit_operation = None;
+        assert!(!a.busy() && !a.repository_busy(&child));
     }
 
     #[test]

@@ -6,7 +6,11 @@ export type ClientMessage = { "type": "hello", protocolVersion: number, token: s
 /**
  * The previously authenticated managed instance, if pinned.
  */
-expectedInstanceId?: string, clientId: string, resumeFrom: Array<ReplayCursor>,
+expectedInstanceId?: string,
+/**
+ * The previously authenticated task database, if pinned.
+ */
+expectedStoreId?: string, clientId: string, resumeFrom: Array<ReplayCursor>,
 /**
  * Nonempty only when cursors will follow the authenticated Hello.
  */

@@ -419,7 +419,7 @@ impl Launcher {
             .next()
             .unwrap_or("download")
             .to_owned();
-        let client = self.daemon.client();
+        let origin = self.server.applied_connection();
         let picker = cx.prompt_for_new_path(Path::new(""), Some(&name));
         cx.spawn(async move |this, cx| {
             let destination = match picker.await {
@@ -436,9 +436,10 @@ impl Launcher {
             let id = Uuid::new_v4();
             let cancelled = Arc::new(AtomicBool::new(false));
             let started = this.update(cx, |this, cx| {
-                if !client.same_connection(&this.daemon.client()) {
+                if !this.server.accepts(&origin) {
                     return false;
                 }
+                this.server.note_write();
                 this.path_downloads
                     .insert(id, (name.into(), cancelled.clone()));
                 cx.notify();
@@ -452,7 +453,7 @@ impl Launcher {
                 .spawn(async move {
                     let _slot = TRANSFER_SLOTS.acquire().await;
                     ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
-                    let lane = client.transfer_connection()?;
+                    let lane = origin.client.transfer_connection()?;
                     receive(|op| request(&lane, op), path, destination, &cancelled)
                 })
                 .await;
@@ -469,12 +470,14 @@ impl Launcher {
     }
 
     pub(super) fn insert_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        let client = self.daemon.client();
-        if !client
-            .daemon_info()
-            .capabilities
-            .iter()
-            .any(|cap| cap == "pathTransfers")
+        let origin = self.server.applied_connection();
+        let client = origin.client.clone();
+        if !self.server.accepts(&origin)
+            || !client
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|cap| cap == "pathTransfers")
         {
             self.show_warning_toast(tr!("file_picker.unsupported"));
             cx.notify();
@@ -501,11 +504,13 @@ impl Launcher {
         self.composer.update(cx, |input, cx| {
             input.insert_pending_path(id.clone(), name.clone(), cx)
         });
-        let supervisor = self.daemon.clone();
+        let supervisor = self.server.daemon.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.path_uploads.insert(id.clone(), cancelled.clone());
+        self.server.note_write();
+        self.server
+            .path_uploads
+            .insert(id.clone(), cancelled.clone());
         cx.spawn(async move |this, cx| {
-            let connection = client.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -522,10 +527,10 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.path_uploads.remove(&id).is_none() {
+                if this.server.path_uploads.remove(&id).is_none() {
                     return;
                 }
-                let result = if connection.same_connection(&this.daemon.client()) {
+                let result = if this.server.accepts(&origin) {
                     result
                 } else {
                     Err(anyhow::anyhow!(
@@ -581,13 +586,11 @@ impl Launcher {
             prompt: None,
         });
         let owner = self.selected_composer_draft_key();
-        let client = self.daemon.client();
+        let origin = self.server.applied_connection();
         cx.spawn(async move |this, cx| {
             let result = picker.await;
             let _ = this.update(cx, |this, cx| {
-                if !client.same_connection(&this.daemon.client())
-                    || this.selected_composer_draft_key() != owner
-                {
+                if !this.server.accepts(&origin) || this.selected_composer_draft_key() != owner {
                     return;
                 }
                 match result {
@@ -793,4 +796,19 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir(root).unwrap();
     }
+}
+
+#[cfg(test)]
+pub(in crate::app) fn upload_file(source: &server::Connection, path: &Path) -> PathBuf {
+    let Reply::Resolved { path, .. } = transfer(
+        &source.client,
+        Source::Device(path.into()),
+        "upload.txt".into(),
+        false,
+        &AtomicBool::new(false),
+    )
+    .unwrap() else {
+        panic!("expected uploaded path")
+    };
+    path
 }

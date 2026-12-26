@@ -59,12 +59,13 @@ impl Launcher {
         // also masks the token again when the Daemon row is reselected.
         self.daemon_token_revealed = false;
         self.pending_window_command = None;
+        self.pending_notification = None;
         let previous_page = self.active_page;
         if previous_page != Some(page) {
             self.provider_page.reset_transient_state();
         }
         self.active_page = Some(page);
-        if page == AppPage::Daemon && self.daemon.is_remote() {
+        if page == AppPage::Daemon && self.server.daemon.is_remote() {
             self.service_query(super::service::ServiceJob::Refresh, cx);
         }
         // Each page starts at its own top; a scroll position carried over
@@ -108,26 +109,29 @@ impl Launcher {
     pub(super) fn ensure_usage_history(&mut self, force: bool, cx: &mut Context<Self>) {
         let window = self.effective_usage_window();
         let satisfied = self
+            .server
             .usage_history
             .as_ref()
             .is_some_and(|history| history.window == window)
             && self
+                .server
                 .usage_history_scanned_at
                 .is_some_and(|scanned| scanned.elapsed() < USAGE_RESCAN_AFTER);
         // A scan for this window already inbound absorbs even a forced
         // refresh — it only just started reading the same files, and a
         // duplicate would burn a background pass to produce the same answer.
-        if self.usage_history_pending_for == Some(window) {
+        if self.server.usage_history_pending_for == Some(window) {
             return;
         }
         if !force && satisfied {
             return;
         }
-        self.usage_history_pending_for = Some(window);
-        self.usage_history_generation += 1;
-        let generation = self.usage_history_generation;
-        let daemon = self.daemon.client();
+        self.server.usage_history_pending_for = Some(window);
+        self.server.usage_history_generation += 1;
+        let generation = self.server.usage_history_generation;
+        let daemon = self.server.daemon.client();
         let project_roots: Vec<PathBuf> = self
+            .server
             .state
             .projects
             .iter()
@@ -151,17 +155,17 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.usage_history_generation != generation {
+                if this.server.usage_history_generation != generation {
                     return;
                 }
-                this.usage_history_pending_for = None;
+                this.server.usage_history_pending_for = None;
                 // The day axis may have changed length; a stale index would
                 // point at the wrong day.
                 this.usage_chart_hover = None;
                 match history {
                     Ok(history) => {
-                        this.usage_history_scanned_at = Some(Instant::now());
-                        this.usage_history = Some(history);
+                        this.server.usage_history_scanned_at = Some(Instant::now());
+                        this.server.usage_history = Some(history);
                     }
                     Err(error) => {
                         launcher_diagnostics::failed("usage.load_failed", error.root_cause());
@@ -196,7 +200,7 @@ impl Launcher {
 
     pub(super) fn render_usage_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let pending = self.usage_history_pending_for.is_some();
+        let pending = self.server.usage_history_pending_for.is_some();
         let expected = self.effective_usage_window();
         // A snapshot of the other shape (statement months vs trailing days)
         // must not masquerade as this view's data — a 30-day scan rendered as
@@ -205,7 +209,7 @@ impl Launcher {
         // replacement scans: the range caption names what is actually shown,
         // and swapping to a spinner on every window click would blink away a
         // page that is still substantially right.
-        let history = self.usage_history.as_ref().filter(|history| {
+        let history = self.server.usage_history.as_ref().filter(|history| {
             matches!(history.window, UsageWindow::Months(_))
                 == matches!(expected, UsageWindow::Months(_))
         });
@@ -1204,6 +1208,7 @@ impl Launcher {
             return div().into_any_element();
         };
         let Some(project) = self
+            .server
             .usage_history
             .as_ref()
             .and_then(|history| history.projects.get(index))
@@ -1235,7 +1240,7 @@ impl Launcher {
         let models_control = self.usage_models_control(
             format!(
                 "usage-project-models-{}-{index}",
-                self.usage_history_generation
+                self.server.usage_history_generation
             ),
             &project.top_models,
             project.cost_usd,
@@ -1390,6 +1395,7 @@ impl Launcher {
         }
         let path = Path::new(&project.path);
         let name = self
+            .server
             .state
             .projects
             .iter()
@@ -1402,11 +1408,12 @@ impl Launcher {
             })
             .unwrap_or_else(|| project.path.clone());
         let home = self
+            .server
             .usage_history
             .as_ref()
             .and_then(|history| history.home_dir.as_deref())
             .map(std::path::PathBuf::from)
-            .or_else(|| self.home_directory.clone());
+            .or_else(|| self.server.home_directory.clone());
         (name, Some(usage_project_path(path, home.as_deref())))
     }
 }

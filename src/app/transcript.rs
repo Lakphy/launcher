@@ -290,7 +290,7 @@ impl Launcher {
         &self,
         session_id: Uuid,
     ) -> Option<Vec<TranscriptRowKind>> {
-        if self.state.selected_session != Some(session_id) {
+        if self.server.state.selected_session != Some(session_id) {
             return None;
         }
         self.sync_transcript_rows();

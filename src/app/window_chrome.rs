@@ -242,17 +242,17 @@ fn client_window_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            activate_window_button(button, window);
+            activate_window_button(button, window, cx);
         })
         .into_any_element()
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn activate_window_button(button: WindowButton, window: &mut Window) {
+fn activate_window_button(button: WindowButton, window: &mut Window, cx: &mut gpui::App) {
     match button {
         WindowButton::Minimize => window.minimize_window(),
         WindowButton::Maximize => window.zoom_window(),
-        WindowButton::Close => crate::platform::hide_window(window),
+        WindowButton::Close => super::Desktop::close_window(window, cx),
     }
 }
 

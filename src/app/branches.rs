@@ -7,6 +7,7 @@ enum BranchOperation {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct BranchPickerTarget {
+    server: launcher_client::profiles::ServerKey,
     session_id: Uuid,
     workspace: PathBuf,
     repository: PathBuf,
@@ -69,7 +70,9 @@ impl Launcher {
     /// Only the branch picker populates this snapshot, and it skips
     /// projectless tasks. Nested repositories do not qualify here.
     pub(super) fn workspace_has_checkout(&self) -> bool {
-        self.visible_branch_snapshot
+        self.server
+            .git
+            .visible_branch_snapshot
             .as_ref()
             .is_some_and(|(path, _)| self.selected_workspace_path() == Some(path.as_path()))
     }
@@ -81,7 +84,7 @@ impl Launcher {
     ) -> SubmissionWorkspace {
         let planned = matches!(session.workspace, SessionWorkspace::NewWorktree { .. });
         let cached = planned
-            .then(|| self.branch_snapshots.peek(&project.path))
+            .then(|| self.server.git.branch_snapshots.peek(&project.path))
             .flatten();
         SubmissionWorkspace::new(
             &session.workspace,
@@ -98,7 +101,7 @@ impl Launcher {
         };
         if !matches!(session.workspace, SessionWorkspace::NewWorktree { .. })
             || session.is_busy()
-            || self.promptless_runtime_starts.contains(&session.id)
+            || self.server.promptless_runtime_starts.contains(&session.id)
         {
             return false;
         }
@@ -125,8 +128,9 @@ impl Launcher {
     pub(super) fn current_branch_picker_target(&self) -> Option<BranchPickerTarget> {
         let session = self.selected_session()?;
         let workspace = self.workspace_path_for_session(session)?;
-        let (path, snapshot) = self.visible_branch_snapshot.as_ref()?;
+        let (path, snapshot) = self.server.git.visible_branch_snapshot.as_ref()?;
         (path == workspace).then(|| BranchPickerTarget {
+            server: self.server.key(),
             session_id: session.id,
             workspace: path.clone(),
             repository: snapshot.repository.clone(),
@@ -142,7 +146,10 @@ impl Launcher {
             && self
                 .selected_session()
                 .is_some_and(|session| !session.is_busy())
-            && !self.promptless_runtime_starts.contains(&target.session_id)
+            && !self
+                .server
+                .promptless_runtime_starts
+                .contains(&target.session_id)
             && !self.repository_busy(&target.repository)
     }
 
@@ -166,30 +173,36 @@ impl Launcher {
     ) -> Option<BranchSnapshot> {
         let workspace_path = workspace_path.to_path_buf();
         let fallback = self
+            .server
+            .git
             .visible_branch_snapshot
             .as_ref()
             .filter(|(path, _)| path == &workspace_path)
             .map(|(_, snapshot)| snapshot.clone());
 
-        match self
+        let git = &mut self.server.git;
+        match git
             .branch_requests
-            .read(&mut self.branch_snapshots, &workspace_path)
+            .read(&mut git.branch_snapshots, &workspace_path)
         {
             Query::Ready(result) => match result.as_ref() {
                 Ok(Some(snapshot)) => {
                     let snapshot = snapshot.clone();
                     self.cache_sidebar_branch_label(&workspace_path, snapshot.display_branch());
-                    self.visible_branch_snapshot = Some((workspace_path, snapshot.clone()));
+                    self.server.git.visible_branch_snapshot =
+                        Some((workspace_path, snapshot.clone()));
                     Some(snapshot)
                 }
                 Ok(None) => {
                     self.cache_sidebar_branch_label(&workspace_path, None);
                     if self
+                        .server
+                        .git
                         .visible_branch_snapshot
                         .as_ref()
                         .is_some_and(|(path, _)| path == &workspace_path)
                     {
-                        self.visible_branch_snapshot = None;
+                        self.server.git.visible_branch_snapshot = None;
                     }
                     None
                 }
@@ -198,27 +211,34 @@ impl Launcher {
             Query::Pending => fallback,
             Query::Missing(token) => {
                 let fetch_path = workspace_path.clone();
-                let daemon = self.daemon.clone();
+                let source = self.server.applied_connection();
+                let workspace = launcher_client::WorkspaceClient::new(source.client.clone());
                 cx.spawn(async move |launcher, cx| {
                     let result = cx
                         .background_executor()
                         .spawn({
                             let fetch_path = fetch_path.clone();
                             async move {
-                                let workspace =
-                                    launcher_client::WorkspaceClient::new(daemon.client());
                                 inspect_checkout(&workspace, fetch_path)
                                     .map_err(|error| error.to_string())
                             }
                         })
                         .await;
                     let _ = launcher.update(cx, |launcher, cx| {
-                        if launcher.branch_requests.finish(&token).is_some() {
+                        if !launcher.server.accepts(&source) {
+                            return;
+                        }
+                        if launcher.server.git.branch_requests.finish(&token).is_some() {
                             // Retry the current footer on the next frame, even
                             // when the invalidated response below is rejected.
                             cx.notify();
                         }
-                        if !launcher.branch_snapshots.fulfill(token, result.clone()) {
+                        if !launcher
+                            .server
+                            .git
+                            .branch_snapshots
+                            .fulfill(token, result.clone())
+                        {
                             return;
                         }
                         match &result {
@@ -243,13 +263,14 @@ impl Launcher {
                                         *branch = current.to_owned();
                                         persisted_branch_changed = true;
                                     }
-                                    launcher.visible_branch_snapshot = Some((fetch_path, snapshot));
+                                    launcher.server.git.visible_branch_snapshot =
+                                        Some((fetch_path, snapshot));
                                     if persisted_branch_changed {
                                         launcher.save();
                                     }
                                 }
                                 Ok(None) => {
-                                    launcher.visible_branch_snapshot = None;
+                                    launcher.server.git.visible_branch_snapshot = None;
                                     if launcher.reconcile_planned_worktree() {
                                         launcher.save();
                                     }
@@ -268,17 +289,17 @@ impl Launcher {
 
     fn invalidate_selected_branch(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
         let Some(path) = self.selected_workspace_path().map(Path::to_owned) else {
-            self.visible_branch_snapshot = None;
+            self.server.git.visible_branch_snapshot = None;
             return None;
         };
-        self.branch_snapshots.invalidate(&path);
+        self.server.git.branch_snapshots.invalidate(&path);
         cx.notify();
         Some(path)
     }
 
     pub(super) fn refresh_selected_branch_snapshot(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.invalidate_selected_branch(cx) {
-            self.repository_card.invalidate(&path);
+            self.invalidate_repositories(&path);
         }
     }
 
@@ -286,7 +307,12 @@ impl Launcher {
     /// Each footer read also counts changed lines and walks untracked files.
     /// An explicit refresh or turn completion cancels the delayed refresh.
     pub(super) fn refresh_after_workspace_activity(&mut self, cx: &mut Context<Self>) {
-        if self.repository_card.activity_refresh.is_some()
+        let server = self.server.key();
+        if self
+            .repository_card
+            .activity_refresh
+            .as_ref()
+            .is_some_and(|(key, _)| *key == server)
             || self.selected_project().is_none_or(Project::is_projectless)
         {
             return;
@@ -294,17 +320,19 @@ impl Launcher {
         let Some(path) = self.selected_workspace_path().map(Path::to_owned) else {
             return;
         };
-        self.repository_card.activity_refresh = Some(cx.spawn(async move |launcher, cx| {
+        let source = self.server.applied_connection();
+        let task = cx.spawn(async move |launcher, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 // Let a slow scan publish before requesting a follow-up. A
                 // steady stream of commands must not starve the first result.
                 if !launcher
                     .read_with(cx, |this, _| {
-                        this.selected_workspace_path() == Some(path.as_path())
-                            && (this.branch_snapshots.is_loading(&path)
+                        this.server.accepts(&source)
+                            && this.selected_workspace_path() == Some(path.as_path())
+                            && (this.server.git.branch_snapshots.is_loading(&path)
                                 || (this.right_panel_visible
-                                    && this.repository_card.is_loading(&path)))
+                                    && this.server.git.repositories.is_loading(&path)))
                     })
                     .unwrap_or(false)
                 {
@@ -314,17 +342,21 @@ impl Launcher {
             let _ = launcher.update(cx, |this, cx| {
                 // Explicit invalidation cancels queued timers. Detach this
                 // timer before invalidating from within its own callback.
-                if let Some(task) = this.repository_card.activity_refresh.take() {
+                if !this.server.accepts(&source) {
+                    return;
+                }
+                if let Some((_, task)) = this.repository_card.activity_refresh.take() {
                     task.detach();
                 }
                 if this.selected_workspace_path() == Some(path.as_path()) {
                     this.invalidate_selected_branch(cx);
                     if this.right_panel_visible {
-                        this.repository_card.invalidate(&path);
+                        this.invalidate_repositories(&path);
                     }
                 }
             });
-        }));
+        });
+        self.repository_card.activity_refresh = Some((server, task));
     }
 
     /// Select an existing branch. A planned worktree remembers it as the base
@@ -370,6 +402,8 @@ impl Launcher {
             return false;
         };
         if self
+            .server
+            .git
             .visible_branch_snapshot
             .as_ref()
             .filter(|(snapshot_path, _)| snapshot_path == &path)
@@ -510,11 +544,14 @@ impl Launcher {
             cx.notify();
             return;
         }
-        let Some(root) = self.reserve_checkout(&path) else {
+        let root = self.repository_root(&path).to_owned();
+        let Some((mutation, workspace)) = self
+            .server
+            .begin_git_mutation(&root, git_scope::Operation::Checkout)
+        else {
             return;
         };
         cx.notify();
-        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
@@ -543,7 +580,9 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                launcher.release_checkout(&root);
+                if !launcher.server.finish_git_mutation(&root, mutation) {
+                    return;
+                }
                 // A failed response may still follow a successful switch.
                 // Invalidate the original checkout even after a session change.
                 launcher.refresh_changed_repository(&path, &root, cx);
@@ -552,7 +591,8 @@ impl Launcher {
                         let current = snapshot.current.clone();
                         launcher.cache_sidebar_branch_label(&path, snapshot.display_branch());
                         if launcher.selected_workspace_path() == Some(path.as_path()) {
-                            launcher.visible_branch_snapshot = Some((path.clone(), snapshot));
+                            launcher.server.git.visible_branch_snapshot =
+                                Some((path.clone(), snapshot));
                             if let Some(current) = current
                                 && let Some(session) = launcher.selected_session_mut()
                                 && let SessionWorkspace::Worktree { branch, .. } =

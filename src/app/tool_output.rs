@@ -158,7 +158,7 @@ impl Cache {
 
 impl Launcher {
     pub(super) fn refresh_tool_output(&mut self, id: Uuid, block: usize, cx: &mut Context<Self>) {
-        let Some(session) = self.state.selected_session else {
+        let Some(session) = self.server.state.selected_session else {
             return;
         };
         let expanded = self.expanded_activity_items.get(&id) == Some(&true);
@@ -173,7 +173,7 @@ impl Launcher {
         let Some(request) = self.tool_outputs.begin(session, id, output, expanded) else {
             return;
         };
-        let daemon = self.daemon.clone();
+        let daemon = self.server.daemon.clone();
         cx.spawn(async move |this, cx| {
             let pages = cx
                 .background_executor()
@@ -194,7 +194,7 @@ impl Launcher {
             let _ = this.update(cx, |this, cx| {
                 if this
                     .tool_outputs
-                    .finish(this.state.selected_session, request, pages)
+                    .finish(this.server.state.selected_session, request, pages)
                 {
                     this.activity_scroll_viewports.borrow_mut().remove(&id);
                     this.remeasure_transcript_block(block);

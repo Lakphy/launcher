@@ -83,7 +83,8 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let content = request.prefill.or_else(|| {
-            self.state
+            self.server
+                .state
                 .sessions
                 .iter()
                 .find(|session| session.id == request.session_id)
@@ -139,11 +140,12 @@ impl Launcher {
     ) {
         self.record_goal_submission(session_id, &operation, cx);
         self.begin_goal_pursuit_turn(session_id, &operation, cx);
-        if let Some(runtime) = self.runtimes.get(&session_id) {
+        if let Some(runtime) = self.server.runtimes.get(&session_id) {
             runtime.driver.goal(operation);
             return;
         }
-        self.pending_goal_operations
+        self.server
+            .pending_goal_operations
             .entry(session_id)
             .or_default()
             .push(operation);
@@ -167,14 +169,14 @@ impl Launcher {
         else {
             return;
         };
-        let Some(session) = self.state.session_mut(session_id) else {
+        let Some(session) = self.server.state.session_mut(session_id) else {
             return;
         };
         session.set_title_from_prompt(objective);
         let notice = tr!("goal.set_notice", objective = notice_objective(objective));
         session.push_message(MessageRole::System, notice);
         session.updated_at = crate::model::unix_time();
-        self.state.mark_session_dirty(session_id);
+        self.server.state.mark_session_dirty(session_id);
         cx.notify();
     }
 
@@ -200,6 +202,7 @@ impl Launcher {
             return;
         }
         let Some(session) = self
+            .server
             .state
             .session_mut(session_id)
             .filter(|session| session.active_turn_id().is_none() && !session.status.is_busy())
@@ -208,7 +211,7 @@ impl Launcher {
         };
         let turn_id = session.begin_provider_turn();
         session.status = SessionStatus::Connecting;
-        self.state.mark_session_dirty(session_id);
+        self.server.state.mark_session_dirty(session_id);
         cx.notify();
         // Continuation can legitimately never come — an inherited deferral,
         // or a goal feature disabled provider-side. Do not let the working
@@ -219,6 +222,7 @@ impl Launcher {
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
                 let stale = launcher
+                    .server
                     .state
                     .sessions
                     .iter()
@@ -242,6 +246,7 @@ impl Launcher {
     /// and without a provider start report qualifies.
     pub(super) fn unwind_unconfirmed_pursuit_turn(&mut self, session_id: Uuid) {
         let Some(session) = self
+            .server
             .state
             .session_mut(session_id)
             .filter(|session| session.active_turn_is_unconfirmed_pursuit())
@@ -254,23 +259,12 @@ impl Launcher {
         if session.status.is_busy() {
             session.status = SessionStatus::Idle;
         }
-        self.state.mark_session_dirty(session_id);
+        self.server.state.mark_session_dirty(session_id);
     }
 
     /// Flush operations accepted before the runtime existed. Called after
     /// any runtime install so the goal lands on the thread that was started
     /// for it — whether the goal path or a racing submission started it.
-    pub(super) fn drain_pending_goal_operations(&mut self, session_id: Uuid) {
-        let Some(operations) = self.pending_goal_operations.remove(&session_id) else {
-            return;
-        };
-        if let Some(runtime) = self.runtimes.get(&session_id) {
-            for operation in operations {
-                runtime.driver.goal(operation);
-            }
-        }
-    }
-
     fn confirm_goal_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.goal_dialog.as_ref() else {
             return;
@@ -282,6 +276,7 @@ impl Launcher {
             return;
         }
         let current_status = self
+            .server
             .state
             .sessions
             .iter()
@@ -348,6 +343,7 @@ impl Launcher {
         let dialog = self.goal_dialog.as_ref()?;
         let theme = Theme::current(cx);
         let current = self
+            .server
             .state
             .sessions
             .iter()

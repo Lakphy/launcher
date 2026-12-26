@@ -543,7 +543,10 @@ impl Launcher {
                 if !self.right_panel_visible {
                     return None;
                 }
-                let registry = self.background_work.get(&self.state.selected_session?)?;
+                let registry = self
+                    .server
+                    .background_work
+                    .get(&self.server.state.selected_session?)?;
                 match self
                     .right_panel_surfaces
                     .get(self.right_panel_active_surface?)?
@@ -1184,7 +1187,11 @@ impl Launcher {
         if !turn.provider_turn_started {
             return None;
         }
-        let pending_turn = self.response_fork_preparations.get(&session.id).copied();
+        let pending_turn = self
+            .server
+            .response_fork_preparations
+            .get(&session.id)
+            .copied();
         Some(AssistantMessageAction {
             session_id: session.id,
             turn_count: turn.turn_count,
@@ -1195,13 +1202,16 @@ impl Launcher {
 
     /// `metrics` rescaled to the user's UI and code font size settings.
     pub(super) fn scaled_markdown_metrics(&self, metrics: MarkdownMetrics) -> MarkdownMetrics {
-        metrics.scaled(self.state.ui_font_size, self.state.code_font_size)
+        metrics.scaled(
+            self.device.read().ui_font_size,
+            self.device.read().code_font_size,
+        )
     }
 
     /// Mono text scale for plain tool-output sections: the code font size
     /// itself, the way every dedicated code surface takes it.
     fn activity_mono_text(&self) -> (f32, f32) {
-        let size = self.state.code_font_size;
+        let size = self.device.read().code_font_size;
         (size, (size * 1.5 * 2.0).round() / 2.0)
     }
 
@@ -1216,7 +1226,7 @@ impl Launcher {
         animate_streaming: bool,
     ) -> MarkdownCtx<'a> {
         let mut ctx = MarkdownCtx::new(row, palette, metrics, self.transcript_selection.clone())
-            .with_math_enabled(self.state.render_math)
+            .with_math_enabled(self.device.read().render_math)
             .with_link_handler(self.markdown_link_handler.clone())
             .with_streaming_animation(animate_streaming);
         if let Some(workspace) = self.selected_workspace_path() {
@@ -1385,7 +1395,9 @@ impl Launcher {
         } else if let Some(stage) = session.and_then(|session| {
             turn_progress_stage(
                 session,
-                self.submission_preparations.contains_key(&session.id),
+                self.server
+                    .submission_preparations
+                    .contains_key(&session.id),
                 self.selected_runtime()
                     .and_then(|runtime| runtime.stream_phase),
             )
@@ -1556,6 +1568,7 @@ impl Launcher {
         for activity in activities {
             let id = activity.id;
             let mut badges = self
+                .server
                 .state
                 .selected_session
                 .zip(activity.source_id.as_deref())
@@ -2283,7 +2296,7 @@ impl Launcher {
                 index,
                 &format!("activity-diff-{id}"),
                 &self.transcript_selection,
-                DiffRowStyle::activity(self.state.code_font_size),
+                DiffRowStyle::activity(self.device.read().code_font_size),
                 theme,
             ),
         }

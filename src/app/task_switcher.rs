@@ -304,6 +304,7 @@ impl Launcher {
 
     fn open_task_switcher(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         let started_tasks = self
+            .server
             .state
             .sessions
             .iter()
@@ -311,12 +312,12 @@ impl Launcher {
             .map(|session| session.id)
             .collect::<Vec<_>>();
         let ordered = ordered_task_ids(
-            self.state.selected_session,
+            self.server.state.selected_session,
             &self.task_switcher.recent_session_ids,
             &started_tasks,
         );
         let Some(highlighted_index) =
-            initial_highlight_index(&ordered, self.state.selected_session, reverse)
+            initial_highlight_index(&ordered, self.server.state.selected_session, reverse)
         else {
             return;
         };
@@ -346,7 +347,7 @@ impl Launcher {
             .ordered_session_ids
             .get(highlighted_index)
             .copied();
-        self.task_switcher.original_session_id = self.state.selected_session;
+        self.task_switcher.original_session_id = self.server.state.selected_session;
         self.task_switcher.columns = task_switcher_column_count(
             self.task_switcher.ordered_session_ids.len(),
             f32::from(window.viewport_size().width),
@@ -408,11 +409,12 @@ impl Launcher {
         let selected = self.task_switcher.highlighted_session_id;
         let original = self.task_switcher.original_session_id;
         let previous_focus = self.task_switcher.dismiss();
-        let may_commit = pointer_selection || self.state.selected_session == original;
+        let may_commit = pointer_selection || self.server.state.selected_session == original;
         let mut focus_after = previous_focus;
         if may_commit
             && let Some(selected) = selected
             && self
+                .server
                 .state
                 .sessions
                 .iter()
@@ -458,7 +460,8 @@ impl Launcher {
                 self.task_switcher.ordered_session_ids[start..end]
                     .iter()
                     .filter_map(|session_id| {
-                        self.state
+                        self.server
+                            .state
                             .sessions
                             .iter()
                             .find(|session| session.id == *session_id)
@@ -477,6 +480,7 @@ impl Launcher {
         let session_id = session.id;
         let highlighted = self.task_switcher.highlighted_session_id == Some(session_id);
         let project_name = self
+            .server
             .state
             .projects
             .iter()

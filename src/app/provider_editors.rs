@@ -453,7 +453,7 @@ impl Launcher {
         let (name_input, description_input, body_input) = build_skill_inputs(window, cx);
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Skill(SkillEditorState {
-            source: self.daemon.client(),
+            source: self.server.daemon.client(),
             id: Uuid::new_v4(),
             provider,
             project_root,
@@ -488,7 +488,7 @@ impl Launcher {
         let (name_input, description_input, body_input) = build_skill_inputs(window, cx);
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Skill(SkillEditorState {
-            source: self.daemon.client(),
+            source: self.server.daemon.client(),
             id,
             provider,
             project_root: project_root.clone(),
@@ -507,7 +507,7 @@ impl Launcher {
         self.mount_provider_editor(window, cx);
         cx.notify();
 
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -581,7 +581,7 @@ impl Launcher {
             return;
         }
         let daemon = editor.source.clone();
-        if daemon.is_disconnected() || !daemon.same_connection(&self.daemon.client()) {
+        if daemon.is_disconnected() || !daemon.same_connection(&self.server.daemon.client()) {
             editor.error =
                 Some("Host connection changed. Reopen this editor before saving.".into());
             cx.notify();
@@ -693,7 +693,7 @@ impl Launcher {
         self.provider_page.pending_delete = None;
         cx.notify();
 
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -750,7 +750,7 @@ impl Launcher {
             build_mcp_inputs(window, cx);
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Mcp(McpEditorState {
-            source: self.daemon.client(),
+            source: self.server.daemon.client(),
             id: Uuid::new_v4(),
             provider,
             project_root,
@@ -794,7 +794,7 @@ impl Launcher {
             build_mcp_inputs(window, cx);
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Mcp(McpEditorState {
-            source: self.daemon.client(),
+            source: self.server.daemon.client(),
             id,
             provider,
             project_root: project_root.clone(),
@@ -819,7 +819,7 @@ impl Launcher {
         self.mount_provider_editor(window, cx);
         cx.notify();
 
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -909,7 +909,7 @@ impl Launcher {
             return;
         }
         let daemon = editor.source.clone();
-        if daemon.is_disconnected() || !daemon.same_connection(&self.daemon.client()) {
+        if daemon.is_disconnected() || !daemon.same_connection(&self.server.daemon.client()) {
             editor.error =
                 Some("Host connection changed. Reopen this editor before saving.".into());
             cx.notify();
@@ -1068,7 +1068,7 @@ impl Launcher {
         self.provider_page.pending_delete = None;
         cx.notify();
 
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         let display_name = name.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1129,7 +1129,7 @@ impl Launcher {
         }
         cx.notify();
 
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()

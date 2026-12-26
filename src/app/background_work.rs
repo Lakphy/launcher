@@ -555,12 +555,13 @@ impl Launcher {
         else {
             return None;
         };
-        Some((self.state.selected_session?, key))
+        Some((self.server.state.selected_session?, key))
     }
 
     pub(super) fn background_output_refresh_delay(&self) -> Option<Duration> {
         let (session_id, key) = self.visible_background_output()?;
-        self.background_work
+        self.server
+            .background_work
             .get(&session_id)?
             .output_refresh_delay(key)
     }
@@ -571,6 +572,7 @@ impl Launcher {
         };
         let key = key.clone();
         let Some((request, text)) = self
+            .server
             .background_work
             .get_mut(&session_id)
             .and_then(|registry| registry.begin_output_refresh(&key))
@@ -589,12 +591,12 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(registry) = this.background_work.get_mut(&session_id)
+                if let Some(registry) = this.server.background_work.get_mut(&session_id)
                     && registry.finish_output_refresh(&key, request, output)
                     && this.visible_background_output() == Some((session_id, &key))
                 {
                     if this.background_output_refresh_delay().is_some() {
-                        signal_event_pump(&this.event_wake_tx);
+                        signal_event_pump(&this.server.event_wake_tx);
                     }
                     cx.notify();
                 }
@@ -610,6 +612,7 @@ impl Launcher {
     ) {
         if activity.kind != crate::model::ActivityKind::Command
             || self
+                .server
                 .state
                 .sessions
                 .iter()
@@ -653,21 +656,23 @@ impl Launcher {
         session_id: Uuid,
         event: BackgroundWorkEvent,
     ) {
-        self.background_work
+        self.server
+            .background_work
             .entry(session_id)
             .or_default()
             .apply(event);
     }
 
     pub(super) fn restore_subagents(&mut self, session_id: Uuid, items: Vec<BackgroundWorkItem>) {
-        self.background_work
+        self.server
+            .background_work
             .entry(session_id)
             .or_default()
             .restore_subagents(items);
     }
 
     pub(super) fn mark_background_work_lost(&mut self, session_id: Uuid) {
-        if let Some(registry) = self.background_work.get_mut(&session_id) {
+        if let Some(registry) = self.server.background_work.get_mut(&session_id) {
             registry.mark_live_lost();
         }
     }
@@ -677,19 +682,21 @@ impl Launcher {
         session_id: Uuid,
         status: BackgroundWorkStatus,
     ) {
-        if let Some(registry) = self.background_work.get_mut(&session_id) {
+        if let Some(registry) = self.server.background_work.get_mut(&session_id) {
             registry.settle_foreground(status);
         }
     }
 
     pub(super) fn session_has_live_background_work(&self, session_id: Uuid) -> bool {
-        self.background_work
+        self.server
+            .background_work
             .get(&session_id)
             .is_some_and(BackgroundWorkRegistry::has_live)
     }
 
     pub(super) fn session_has_live_detached_work(&self, session_id: Uuid) -> bool {
-        self.background_work
+        self.server
+            .background_work
             .get(&session_id)
             .is_some_and(BackgroundWorkRegistry::has_live_detached)
     }
@@ -699,7 +706,7 @@ impl Launcher {
         session_id: Uuid,
         activity_id: &str,
     ) -> Vec<&BackgroundWorkItem> {
-        let Some(registry) = self.background_work.get(&session_id) else {
+        let Some(registry) = self.server.background_work.get(&session_id) else {
             return Vec::new();
         };
         registry
@@ -713,10 +720,11 @@ impl Launcher {
 
     pub(super) fn maybe_refresh_background_work(&mut self, cx: &mut Context<Self>) {
         self.refresh_visible_background_output(cx);
-        let selected = self.state.selected_session;
-        for (session_id, runtime) in &mut self.runtimes {
+        let selected = self.server.state.selected_session;
+        for (session_id, runtime) in &mut self.server.runtimes {
             let should_refresh = selected == Some(*session_id)
                 || self
+                    .server
                     .background_work
                     .get(session_id)
                     .is_some_and(BackgroundWorkRegistry::has_live);
@@ -729,10 +737,10 @@ impl Launcher {
             }
         }
 
-        if self.last_background_work_tick.elapsed() >= BACKGROUND_WORK_TICK_INTERVAL
+        if self.server.last_background_work_tick.elapsed() >= BACKGROUND_WORK_TICK_INTERVAL
             && selected.is_some_and(|session_id| self.session_has_live_background_work(session_id))
         {
-            self.last_background_work_tick = Instant::now();
+            self.server.last_background_work_tick = Instant::now();
             cx.notify();
         }
 
@@ -747,6 +755,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let control_id = self
+            .server
             .background_work
             .get(&session_id)
             .and_then(|registry| registry.items.get(&key))
@@ -756,6 +765,7 @@ impl Launcher {
             return;
         };
         let Some(driver) = self
+            .server
             .runtimes
             .get(&session_id)
             .map(|runtime| runtime.driver.clone())
@@ -779,6 +789,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let Some(title) = self
+            .server
             .background_work
             .get(&session_id)
             .and_then(|registry| registry.items.get(&key))
@@ -786,7 +797,7 @@ impl Launcher {
         else {
             return;
         };
-        if self.state.selected_session != Some(session_id) {
+        if self.server.state.selected_session != Some(session_id) {
             self.select_session(session_id, cx);
         }
         self.open_right_panel_surface(RightPanelSurface::BackgroundWork { key, title }, cx);
@@ -798,8 +809,9 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let session_id = self.state.selected_session;
-        let registry = session_id.and_then(|session_id| self.background_work.get(&session_id));
+        let session_id = self.server.state.selected_session;
+        let registry =
+            session_id.and_then(|session_id| self.server.background_work.get(&session_id));
         let item = registry.and_then(|registry| registry.items.get(key));
         let Some(item) = item else {
             return div()

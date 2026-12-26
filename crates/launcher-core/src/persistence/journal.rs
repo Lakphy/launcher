@@ -381,6 +381,24 @@ impl StateStore {
         self.with_db(|db| head(db, id))
     }
 
+    /// Reuse the identity created by migration 0004 for the operation journal.
+    /// A missing/corrupt row must never silently turn a known store into a new one.
+    pub(crate) fn store_id(&self) -> io::Result<Uuid> {
+        self.with_db(|db| {
+            let id: String = db
+                .query_row(
+                    "SELECT instance_id FROM session_authority_metadata WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(to_io_error)?;
+            Uuid::parse_str(&id)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| io::Error::other("invalid task database identity"))
+        })
+    }
+
     /// Keep the client-supplied runtime identity single-use across process
     /// restarts. A retained marker has no transcript and never needs review.
     pub(crate) fn reserve_runtime(&self, session_id: Uuid, runtime_id: Uuid) -> io::Result<()> {

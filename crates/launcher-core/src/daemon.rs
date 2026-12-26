@@ -52,6 +52,7 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
 }
 
 pub struct LauncherBackend {
+    store_id: Uuid,
     computer_host: Option<Uuid>,
     computer_guard: parking_lot::RwLock<()>,
     tasks: Arc<Authority>,
@@ -87,6 +88,7 @@ impl LauncherBackend {
         let mut task_state = task_store
             .load()
             .context("could not load Launcher task database")?;
+        let store_id = task_store.store_id()?;
         let removed_session_ids = task_store.removed_session_ids()?;
         migrate_projectless_state(&task_store, &mut task_state)?;
         let composer_drafts = ComposerDraftStore::for_state_path(task_store.path());
@@ -111,6 +113,7 @@ impl LauncherBackend {
             Arc::clone(&quota_history),
         ));
         Ok(Self {
+            store_id,
             computer_host: None,
             computer_guard: parking_lot::RwLock::new(()),
             tasks: Arc::new(Authority::new(
@@ -1679,6 +1682,10 @@ impl LauncherBackend {
 }
 
 impl Backend for LauncherBackend {
+    fn store_id(&self) -> Option<Uuid> {
+        Some(self.store_id)
+    }
+
     fn computer_host(&self) -> Option<Uuid> {
         self.computer_host
     }

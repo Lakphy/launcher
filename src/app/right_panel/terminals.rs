@@ -14,8 +14,10 @@ impl Launcher {
             return None;
         }
         let theme = Theme::current(cx);
-        let loading = self.terminal_page.directory_terminals.is_loading(cwd);
-        let snapshot = self.terminal_page.snapshot_directory_terminals(cwd);
+        let listing = &self.server.directory_terminals;
+        let loading = listing.is_loading(cwd);
+        let snapshot = listing.snapshot(cwd);
+        let refresh_source = self.server.applied_connection();
         let (items, error) = match snapshot.as_deref() {
             Some(Ok(items)) => (items.as_slice(), None),
             Some(Err(message)) => (&[][..], Some(message.as_str())),
@@ -32,7 +34,7 @@ impl Launcher {
             .disabled(loading)
             .on_activation(cx, move |this, _, cx| {
                 if !loading {
-                    this.refresh_terminal_page_directory(refresh_cwd.clone(), cx);
+                    this.refresh_terminal_page_directory(&refresh_source, refresh_cwd.clone(), cx);
                 }
             });
 
@@ -109,7 +111,13 @@ impl Launcher {
 
         for item in items {
             let item = item.clone();
-            let id = format!("overview-terminal-{}", item.terminal_id);
+            let source = self.server.applied_connection();
+            let id = format!(
+                "overview-terminal-{}-{}-{}",
+                source.key(),
+                item.terminal_id,
+                item.runtime_id
+            );
             let focus = self.transcript_control_focus(id.clone(), cx);
             let (status, status_color) = if item.exited {
                 (tr!("terminal.process_exited"), theme.text_tertiary)
@@ -170,7 +178,7 @@ impl Launcher {
                             .child(status),
                     )
                     .on_activation(cx, move |this, _, cx| {
-                        this.attach_workspace_terminal(&item, cx);
+                        this.attach_workspace_terminal(&source, &item, cx);
                     }),
             );
         }
@@ -180,34 +188,32 @@ impl Launcher {
 
     pub(in crate::app) fn attach_workspace_terminal(
         &mut self,
+        source: &server::Connection,
         info: &launcher_client::TerminalInfo,
         cx: &mut Context<Self>,
     ) {
         if self.selected_workspace_path() != Some(info.cwd.as_path()) {
             return;
         }
+        let Some(target) = self.server.terminal_attachment(source, info) else {
+            return;
+        };
         if let Some(index) = self.right_panel_surfaces.iter().position(|surface| {
             surface
                 .terminal_id()
                 .and_then(|id| self.right_panel_terminals.get(&id))
-                .is_some_and(|view| view.read(cx).daemon_terminal_id() == info.terminal_id)
+                .is_some_and(|view| view.read(cx).matches_target(&target))
         }) {
             self.select_right_panel_tab(Some(index), cx);
             return;
         }
         // There can be only one subscription per runtime on this connection.
-        if self.has_open_daemon_terminal(info.terminal_id, cx) {
+        if self.has_open_daemon_terminal(&target, cx) {
             self.show_toast(tr!("right_panel.terminal_open_elsewhere"));
             return;
         }
         let tab_id = Uuid::new_v4();
-        let view = self.build_daemon_terminal(
-            info.cwd.clone(),
-            info.terminal_id,
-            Some(info.runtime_id),
-            None,
-            cx,
-        );
+        let view = self.build_daemon_terminal(info.cwd.clone(), Some(target), None, cx);
         self.right_panel_terminals.insert(tab_id, view);
         self.open_right_panel_surface(RightPanelSurface::Terminal(tab_id), cx);
     }
@@ -252,55 +258,5 @@ impl Launcher {
             }
         }
         self.visible_terminals = next_visible;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::query::{Query, QueryCache};
-    use launcher_client::TerminalInfo;
-
-    #[test]
-    fn directory_terminal_snapshot_keeps_previous_list_while_refreshing_same_workspace() {
-        let mut cache: QueryCache<PathBuf, Result<Vec<TerminalInfo>, String>> = QueryCache::new(4);
-        let workspace_a = PathBuf::from("/workspace/a");
-        let workspace_b = PathBuf::from("/workspace/b");
-        let info = TerminalInfo {
-            terminal_id: Uuid::new_v4(),
-            runtime_id: Uuid::new_v4(),
-            cwd: workspace_a.clone(),
-            cols: 120,
-            rows: 36,
-            has_writer: false,
-            keep_alive: true,
-            exited: false,
-        };
-
-        let Query::Missing(token) = cache.read(&workspace_a) else {
-            panic!("expected initial miss");
-        };
-        assert!(cache.fulfill(token, Ok(vec![info.clone()])));
-        let visible = Some((workspace_a.clone(), cache.peek(&workspace_a).unwrap()));
-
-        // Invalidation starts a refresh, while the previous snapshot stays
-        // available for workspace_a and never bleeds into workspace_b.
-        cache.invalidate(&workspace_a);
-        assert!(cache.peek(&workspace_a).is_none());
-        let snapshot_for = |cwd: &PathBuf| {
-            cache.peek(cwd).or_else(|| {
-                visible
-                    .as_ref()
-                    .filter(|(path, _)| path == cwd)
-                    .map(|(_, result)| Arc::clone(result))
-            })
-        };
-        assert_eq!(
-            snapshot_for(&workspace_a)
-                .as_deref()
-                .and_then(|res| res.as_ref().ok().map(Vec::len)),
-            Some(1)
-        );
-        assert!(snapshot_for(&workspace_b).is_none());
     }
 }

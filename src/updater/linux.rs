@@ -274,6 +274,7 @@ impl Updater {
         };
 
         let (handoff_tx, handoff_rx) = std::sync::mpsc::sync_channel::<(Child, StagedUpdate)>(1);
+        let staged = self.staged.clone();
         let status = self.status.clone();
         let events = self.events.clone();
         if std::thread::Builder::new()
@@ -289,9 +290,21 @@ impl Updater {
                     .map(BufReader::new)
                     .and_then(|mut stdout| stdout.read_line(&mut acknowledgement).ok());
                 if read.is_some() && acknowledgement.trim_end() == "READY" {
-                    let _staging = update.disarm();
-                    let _ = events.try_send(UpdaterEvent::QuitAndInstall);
+                    let (reply, decision) = std::sync::mpsc::channel();
+                    if events.try_send(UpdaterEvent::QuitAndInstall(reply)).is_ok()
+                        && decision.recv_timeout(std::time::Duration::from_secs(10)) == Ok(true)
+                    {
+                        let _staging = update.disarm();
+                        let _ = child.wait();
+                        return;
+                    }
+                    // An editor changed while the helper was validating.
+                    // Keep the staged update available for a later attempt.
+                    let _ = child.kill();
                     let _ = child.wait();
+                    *staged.lock().unwrap_or_else(|p| p.into_inner()) = Some(update);
+                    *status.lock().unwrap_or_else(|p| p.into_inner()) = UpdateStatus::Available;
+                    let _ = events.try_send(UpdaterEvent::StatusChanged(UpdateStatus::Available));
                     return;
                 }
 

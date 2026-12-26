@@ -58,7 +58,7 @@ fn service_issue(error: launcher_client::ProbeError) -> String {
 impl Launcher {
     pub(super) fn service_query(&mut self, job: ServiceJob, cx: &mut Context<Self>) {
         use ServiceJob::*;
-        if self.service.pending || !self.daemon.is_remote() {
+        if self.service.pending || !self.server.daemon.is_remote() {
             return;
         }
         let tracking = active(&self.service.update);
@@ -84,8 +84,9 @@ impl Launcher {
                 json!({"type":"cancelUpdate","operationId":self.service.update["operationId"],"requestId":Uuid::new_v4()})
             }
         };
-        let settled = !self.has_unsynced_work() && self.promptless_runtime_starts.is_empty();
+        let settled = !self.has_unsynced_work() && self.server.promptless_runtime_starts.is_empty();
         let idle = self
+            .server
             .state
             .sessions
             .iter()
@@ -104,7 +105,7 @@ impl Launcher {
         self.service.generation += 1;
         self.service.error = None;
         let generation = self.service.generation;
-        let daemon = self.daemon.clone();
+        let daemon = self.server.daemon.clone();
         let original_request = action["requestId"].clone();
         let started = Instant::now();
         cx.notify();
@@ -220,7 +221,7 @@ impl Launcher {
                     }
                     if !poll || this.service.retry >= 4 {
                         if this.service.paused || pause {
-                            this.daemon.resume_connection();
+                            this.server.daemon.resume_connection();
                         }
                         this.service.paused = false;
                     }

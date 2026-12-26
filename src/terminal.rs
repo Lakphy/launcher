@@ -1,18 +1,18 @@
 //! GPUI terminal backed exclusively by the connected daemon. Alacritty owns
 //! the VT state and visible grid. Only the shared transport touches a shell.
 mod connection;
+mod session;
 mod status;
 
 use connection::{Action, Connection, InputGate, Status, Update};
 use futures::{StreamExt, channel::mpsc};
-use launcher_client::DaemonSupervisor;
+pub(crate) use session::{TerminalId, TerminalTarget, TerminalViewEvent};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::Duration;
-use uuid::Uuid;
 
 use crate::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -235,9 +235,7 @@ struct TerminalSession {
 
 impl TerminalSession {
     fn new(
-        daemon: DaemonSupervisor,
-        terminal_id: Uuid,
-        existing: Option<Uuid>,
+        target: TerminalTarget,
         cwd: PathBuf,
         size: (usize, usize),
         updates: mpsc::UnboundedSender<Update>,
@@ -245,9 +243,7 @@ impl TerminalSession {
         let mut session = Self::emulator(size, updates.clone())?;
         let window_size = *session.proxy.window_size.lock();
         let connection = Arc::new(Connection::start(
-            daemon,
-            terminal_id,
-            existing,
+            target,
             cwd,
             (window_size.num_cols, window_size.num_lines),
             &session,
@@ -695,13 +691,6 @@ impl TerminalCursorBlink {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TerminalViewEvent {
-    Focused,
-    Metadata,
-    OpenLink(String),
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TerminalCorners {
     pub top_left: bool,
@@ -729,8 +718,7 @@ pub struct TerminalView {
     control_focus: FocusHandle,
     terminate_focus: FocusHandle,
     restart_focus: FocusHandle,
-    terminal_id: Uuid,
-    daemon: DaemonSupervisor,
+    target: TerminalTarget,
     status: Status,
     gap: bool,
     corners: TerminalCorners,
@@ -756,9 +744,7 @@ pub struct TerminalView {
 impl TerminalView {
     pub fn new(
         working_directory: PathBuf,
-        terminal_id: Uuid,
-        existing: Option<Uuid>,
-        daemon: DaemonSupervisor,
+        target: TerminalTarget,
         tab_focus: Option<FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -774,8 +760,7 @@ impl TerminalView {
             control_focus: cx.focus_handle(),
             terminate_focus: cx.focus_handle(),
             restart_focus: cx.focus_handle(),
-            terminal_id,
-            daemon,
+            target,
             status: Status::Connecting,
             gap: false,
             corners: TerminalCorners::default(),
@@ -795,27 +780,22 @@ impl TerminalView {
             context_menu,
             _subscriptions: subscriptions,
         };
-        view.start_connection(existing, (80, 24), cx);
+        view.start_connection((80, 24), cx);
         view
     }
 
-    fn start_connection(
-        &self,
-        existing: Option<Uuid>,
-        size: (usize, usize),
-        cx: &mut Context<Self>,
-    ) {
-        let daemon = self.daemon.clone();
+    fn start_connection(&self, size: (usize, usize), cx: &mut Context<Self>) {
+        let target = self.target.clone();
         let cwd = self.working_directory.clone();
-        let id = self.terminal_id;
+        let id = self.target.id;
         let (tx, mut rx) = mpsc::unbounded();
         cx.spawn(async move |this, cx| {
             let started = cx
                 .background_executor()
-                .spawn(async move { TerminalSession::new(daemon, id, existing, cwd, size, tx) })
+                .spawn(async move { TerminalSession::new(target, cwd, size, tx) })
                 .await;
             let installed = this.update(cx, |this, cx| {
-                if this.terminal_id != id {
+                if this.target.id != id {
                     return false;
                 }
                 match started {
@@ -835,7 +815,7 @@ impl TerminalView {
             while let Some(update) = rx.next().await {
                 let grid = matches!(update, Update::Grid);
                 let active = this.update(cx, |this, cx| {
-                    if this.terminal_id != id {
+                    if this.target.id != id {
                         return false;
                     }
                     match update {
@@ -848,6 +828,7 @@ impl TerminalView {
                                 }
                             }
                         }
+                        Update::Source(source) => this.target.source = Some(source),
                         Update::State(status) => this.status = status,
                         Update::Gap => this.gap = true,
                         Update::InputInterrupted(detail) => {
@@ -883,13 +864,13 @@ impl TerminalView {
 
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let size = self.session.take().map(|s| s.grid_size).unwrap_or((80, 24));
-        self.terminal_id = Uuid::new_v4();
+        self.target.restart();
         self.status = Status::Connecting;
         self.error = None;
         self.gap = false;
         self.title.clear();
         self.last_snapshot = None;
-        self.start_connection(None, size, cx);
+        self.start_connection(size, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -899,10 +880,6 @@ impl TerminalView {
             self.error = Some(tr!("terminal.transport_failed"));
             cx.notify();
         }
-    }
-
-    pub fn daemon_terminal_id(&self) -> Uuid {
-        self.terminal_id
     }
 
     pub fn working_directory(&self) -> &Path {
@@ -1086,7 +1063,7 @@ impl TerminalView {
                 .and_then(|session| session.link_at(point))
         {
             self.selecting = false;
-            cx.emit(TerminalViewEvent::OpenLink(link.value.clone()));
+            self.emit_link(link.value.clone(), cx);
             self.hovered_link = Some(link);
             window.prevent_default();
             cx.stop_propagation();

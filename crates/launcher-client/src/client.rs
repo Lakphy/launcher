@@ -376,6 +376,31 @@ pub struct DaemonClient {
     outgoing: smol::channel::Sender<ClientMessage>,
 }
 
+/// An epoch pin is only needed when reconnecting to the same running worker.
+/// A store pin remains valid across worker restarts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConnectionPins {
+    pub instance_id: Option<Uuid>,
+    pub store_id: Option<Uuid>,
+    pub epoch: Option<Uuid>,
+}
+
+impl ConnectionPins {
+    fn validate(self, info: &DaemonInfo) -> Result<(), ProbeError> {
+        // Older managed gateways report the instance on their management
+        // endpoint alone. The supervisor separately verifies its worker epoch.
+        if self.instance_id.is_some_and(|expected| {
+            info.installation_kind != Some(launcher_protocol::InstallationKind::Managed)
+                || info.instance_id.is_some_and(|actual| actual != expected)
+        }) || (self.store_id.is_some() && info.store_id != self.store_id)
+            || (self.epoch.is_some() && info.epoch != self.epoch)
+        {
+            return Err(ProbeError::InstanceMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// A one-shot query must never print credentials, an untrusted rejection message
 /// or the contents of an unexpected response on the CLI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -432,6 +457,7 @@ impl DaemonClient {
             resume_pages: None,
             supports_resync: None,
             expected_instance_id: None,
+            expected_store_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
             supports_daemon_runtime: None,
@@ -467,14 +493,35 @@ impl DaemonClient {
         resume_from: Vec<ReplayCursor>,
         expected_instance_id: Option<Uuid>,
     ) -> anyhow::Result<Self> {
-        Self::connect_endpoint(
-            probe_url(address)?,
+        Self::connect_with_pins(address, token, resume_from, expected_instance_id, None)
+    }
+
+    pub fn connect_with_pins(
+        address: &str,
+        token: String,
+        resume_from: Vec<ReplayCursor>,
+        expected_instance_id: Option<Uuid>,
+        expected_store_id: Option<Uuid>,
+    ) -> anyhow::Result<Self> {
+        Self::connect_expected(
+            address,
             token,
             resume_from,
-            false,
-            expected_instance_id,
-            None,
+            ConnectionPins {
+                instance_id: expected_instance_id,
+                store_id: expected_store_id,
+                epoch: None,
+            },
         )
+    }
+
+    pub(crate) fn connect_expected(
+        address: &str,
+        token: String,
+        resume_from: Vec<ReplayCursor>,
+        pins: ConnectionPins,
+    ) -> anyhow::Result<Self> {
+        Self::connect_endpoint(probe_url(address)?, token, resume_from, false, pins, None)
     }
 
     /// Only the address read from the local child process is allowed to use
@@ -483,13 +530,14 @@ impl DaemonClient {
         address: std::net::SocketAddr,
         token: String,
         resume_from: Vec<ReplayCursor>,
+        pins: ConnectionPins,
     ) -> anyhow::Result<Self> {
         let client = Self::connect_endpoint(
             url::Url::parse(&format!("ws://{address}/v1"))?,
             token,
             resume_from,
             true,
-            None,
+            pins,
             None,
         )?;
         if cfg!(debug_assertions)
@@ -509,7 +557,7 @@ impl DaemonClient {
         token: String,
         mut resume_from: Vec<ReplayCursor>,
         desktop_child: bool,
-        expected_instance_id: Option<Uuid>,
+        pins: ConnectionPins,
         transfer_epoch: Option<Uuid>,
     ) -> anyhow::Result<Self> {
         use launcher_protocol::{MAX_RESUME_PAGES, RESUME_PAGE_SIZE};
@@ -539,8 +587,12 @@ impl DaemonClient {
             desktop_child,
             MAX_WIRE_MESSAGE_BYTES,
         )?;
-        // Keep the legacy v9 layout for every set that still fits the wire
-        // limit. A page size is conservative and not the handshake limit.
+        // A replacement peer may ignore identity pins. Keep remote session
+        // and runtime IDs off the wire until its Hello passes validation.
+        // Local children and unpinned callers retain the legacy inline layout.
+        let defer_resume = !desktop_child
+            && pages > 0
+            && (pins.store_id.is_some() || pins.epoch.is_some() || pins.instance_id.is_some());
         let client_id = Uuid::new_v4();
         let encode = |cursors, resume_pages| {
             serde_json::to_string(&ClientMessage::Hello {
@@ -550,7 +602,8 @@ impl DaemonClient {
                 resume_from: cursors,
                 resume_pages,
                 supports_resync: Some(true),
-                expected_instance_id,
+                expected_instance_id: pins.instance_id,
+                expected_store_id: pins.store_id,
                 supports_chunks: Some(true),
                 supports_provider_receipts: Some(true),
                 supports_daemon_runtime: Some(true),
@@ -558,7 +611,7 @@ impl DaemonClient {
                 probe_only: None,
             })
         };
-        let inline = if pages <= 2 {
+        let inline = if !defer_resume && pages <= 2 {
             Some(encode(resume_from.clone(), None)?)
                 .filter(|wire| wire.len() <= launcher_protocol::MAX_HANDSHAKE_MESSAGE_BYTES)
         } else {
@@ -575,19 +628,14 @@ impl DaemonClient {
         }
         socket.send(Message::Text(hello.into()))?;
         let info = daemon_info(read_server_message(&mut socket)?)?;
+        // A legacy peer may silently ignore the expected identity in Hello.
+        // Verify its reply before sending resume pages or opening any channel.
+        pins.validate(&info)?;
         let dedicated = info.capabilities.iter().any(|c| c == "dedicatedTransfers");
         if transfer_epoch.is_some()
-            && (!dedicated
-                || info.epoch != transfer_epoch
-                || info.instance_id != expected_instance_id)
+            && (!dedicated || info.epoch != transfer_epoch || info.instance_id != pins.instance_id)
         {
             bail!("launcher-daemon changed before attachment transfer");
-        }
-        if let Some(expected) = expected_instance_id
-            && (info.installation_kind != Some(launcher_protocol::InstallationKind::Managed)
-                || info.instance_id.is_some_and(|actual| actual != expected))
-        {
-            return Err(ProbeError::InstanceMismatch.into());
         }
         if let Some(epoch) = info.epoch {
             last_sequences.retain(|&(session_id, _), cursor| {
@@ -707,6 +755,7 @@ impl DaemonClient {
             inner: Self::inner(
                 DaemonInfo {
                     instance_id: None,
+                    store_id: None,
                     protocol_version: 0,
                     daemon_version: String::new(),
                     release_version: None,
@@ -1013,7 +1062,11 @@ impl DaemonClient {
                         token.clone(),
                         Vec::new(),
                         *desktop_child,
-                        self.inner.info.instance_id,
+                        ConnectionPins {
+                            instance_id: self.inner.info.instance_id,
+                            store_id: self.inner.info.store_id,
+                            epoch: None,
+                        },
                         Some(*epoch),
                     )
                     .inspect_err(|error| {
@@ -1337,9 +1390,13 @@ fn daemon_info(reply: ServerMessage) -> Result<DaemonInfo, ProbeError> {
             protocol_version, ..
         } if protocol_version != PROTOCOL_VERSION => Err(ProbeError::Protocol),
         ServerMessage::Hello {
+            store_id: Some(id), ..
+        } if id.is_nil() => Err(ProbeError::InvalidResponse),
+        ServerMessage::Hello {
             protocol_version,
             daemon_version,
             instance_id,
+            store_id,
             release_version,
             build_id,
             epoch,
@@ -1348,6 +1405,7 @@ fn daemon_info(reply: ServerMessage) -> Result<DaemonInfo, ProbeError> {
             ..
         } => Ok(DaemonInfo {
             instance_id,
+            store_id,
             protocol_version,
             daemon_version,
             release_version: release_version.filter(|version| !version.trim().is_empty()),
@@ -2462,6 +2520,47 @@ mod tests {
     }
 
     #[test]
+    fn pinned_resume_does_not_send_cursors_to_a_different_store() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let store = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let hello: serde_json::Value =
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(hello["expectedStoreId"], json!(store));
+            assert_eq!(hello["resumeFrom"], json!([]));
+            assert_eq!(hello["resumePages"], 1);
+            write_json(
+                &mut ws,
+                &json!({"type":"hello","protocolVersion":9,"daemonVersion":"test",
+                    "storeId":Uuid::new_v4(),"capabilities":["pagedResume"]}),
+            )
+            .unwrap();
+            assert!(matches!(ws.read(), Err(_) | Ok(Message::Close(_))));
+        });
+        let cursor = ReplayCursor {
+            session_id: Uuid::new_v4(),
+            runtime_id: Uuid::new_v4(),
+            epoch: Uuid::new_v4(),
+            sequence: 7,
+        };
+        let error = DaemonClient::connect_with_pins(
+            &address,
+            "test".into(),
+            vec![cursor],
+            None,
+            Some(store),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.downcast_ref(), Some(&ProbeError::InstanceMismatch));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn resync_forgets_only_the_affected_cursor_and_buffered_events() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -2627,6 +2726,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(info.daemon_version, "0.1.0");
+        assert_eq!(info.store_id, None);
         assert_eq!(info.release_version, None);
         assert!(
             info.epoch.is_none() && info.build_id.is_none() && info.installation_kind.is_none()
@@ -2656,6 +2756,10 @@ mod tests {
             ),
             (
                 json!({"type": "hello", "protocolVersion": 9}),
+                ProbeError::InvalidResponse,
+            ),
+            (
+                json!({"type": "hello", "protocolVersion": 9, "daemonVersion":"v9", "storeId":Uuid::nil()}),
                 ProbeError::InvalidResponse,
             ),
             (json!({"type": "shuttingDown"}), ProbeError::InvalidResponse),

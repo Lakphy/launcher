@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+pub(super) use super::registry::SessionKey as PanelSession;
 use super::*;
+use launcher_client::profiles::ServerKey;
 
 mod review_actions;
 mod terminals;
@@ -53,17 +55,31 @@ fn expand_all_key(event: &KeyDownEvent) -> bool {
         && !(modifiers.alt || modifiers.control || modifiers.platform || modifiers.function)
 }
 
+/// Paths come from the host. Two servers can serve the same checkout name.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct PanelWorkspace {
+    server: ServerKey,
+    root: PathBuf,
+}
+
 /// A review belongs to a particular checkout inside a task.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ReviewTarget {
+    server: Option<ServerKey>,
     workspace: PathBuf,
     repository: Option<PathBuf>,
     source: ReviewDiffSource,
 }
 
 impl ReviewTarget {
-    fn new(workspace: PathBuf, repository: Option<PathBuf>, source: ReviewDiffSource) -> Self {
+    fn new(
+        server: ServerKey,
+        workspace: PathBuf,
+        repository: Option<PathBuf>,
+        source: ReviewDiffSource,
+    ) -> Self {
         Self {
+            server: Some(server),
             workspace,
             repository,
             source,
@@ -730,6 +746,34 @@ fn visible_working_tree_entries(
     entries
 }
 
+/// Git emits slash-separated names on Windows too. Interpret separators
+/// using the host's absolute root, independent of the desktop OS. This is
+/// used only by the unsaved-edit guard when invoking a repository action.
+fn host_file_matches(workspace: &Path, path: &str, root: &Path, file: Option<&str>) -> bool {
+    let workspace = workspace.to_string_lossy();
+    let root = root.to_string_lossy();
+    let windows = workspace.starts_with(r"\\") || workspace.as_bytes().get(1) == Some(&b':');
+    let split = |ch| ch == '/' || (windows && ch == '\\');
+    let component = |part: &&str| !part.is_empty() && *part != ".";
+    let mut actual = workspace
+        .split(split)
+        .chain(path.split(split))
+        .filter(component);
+    let expected = root
+        .split(split)
+        .chain(file.unwrap_or_default().split(split))
+        .filter(component);
+    for part in expected {
+        let Some(next) = actual.next() else {
+            return false;
+        };
+        if next != part && !(windows && next.eq_ignore_ascii_case(part)) {
+            return false;
+        }
+    }
+    file.is_none() || actual.next().is_none()
+}
+
 /// The language name for a file, as understood by [`crate::md::highlight`].
 /// Names the lexer does not know simply render unhighlighted.
 fn file_highlighter_language(relative_path: &str) -> &'static str {
@@ -866,6 +910,12 @@ impl EditorSaves {
         Some(content.to_owned())
     }
 
+    pub(super) fn disconnect(&mut self) {
+        if self.active {
+            self.finish(None);
+        }
+    }
+
     fn finish(&mut self, saved: Option<&str>) -> Option<String> {
         self.unconfirmed = saved.is_none();
         let next = self
@@ -878,7 +928,7 @@ impl EditorSaves {
 }
 
 /// Text is editable only when the daemon can validate its baseline.
-fn read_right_panel_file(
+pub(super) fn read_right_panel_file(
     workspace: &launcher_client::WorkspaceClient,
     project_path: &Path,
     relative_path: &str,
@@ -896,6 +946,24 @@ fn read_right_panel_file(
             None,
         ),
         Err(error) => (tr!("files.unable_to_edit", error = error.to_string()), None),
+    }
+}
+
+pub(super) fn write_right_panel_file(
+    workspace: &launcher_client::WorkspaceClient,
+    root: PathBuf,
+    relative_path: PathBuf,
+    version: String,
+    content: String,
+) -> anyhow::Result<String> {
+    match workspace.request(launcher_client::WorkspaceOperation::WriteTextFile {
+        root,
+        relative_path,
+        content,
+        expected_version: Some(version),
+    })? {
+        launcher_client::WorkspaceResult::TextFileWritten { version } => Ok(version),
+        _ => anyhow::bail!("the daemon returned an invalid file response"),
     }
 }
 
@@ -1617,6 +1685,19 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_drops_the_queue_but_preserves_an_unconfirmed_undo() {
+        let mut saves = EditorSaves::default();
+        assert!(saves.request("changed", "disk").is_some());
+        assert!(saves.request("queued", "disk").is_none());
+        saves.disconnect();
+        assert!(saves.dirty("disk", "disk"));
+        assert_eq!(saves.request("disk", "disk").as_deref(), Some("disk"));
+        assert_eq!(saves.finish(Some("disk")), None);
+        saves.disconnect();
+        assert!(!saves.dirty("disk", "disk"));
+    }
+
+    #[test]
     fn clean_editor_cache_excludes_closed_files_and_keeps_the_active_file() {
         let mut tabs = (0..50)
             .map(|i| RightPanelSurface::File(format!("file-{i}")))
@@ -1909,8 +1990,64 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_files_match_nested_repositories_with_the_host_separator() {
+        let workspace = Path::new(r"C:\work");
+        let repo = Path::new(r"C:\work\repo");
+        assert!(host_file_matches(workspace, r"repo\src\file", repo, None));
+        assert!(host_file_matches(
+            workspace,
+            r"repo\src\file",
+            repo,
+            Some("src/file")
+        ));
+        assert!(!host_file_matches(workspace, r"repo2\src\file", repo, None));
+        assert!(!host_file_matches(
+            workspace,
+            r"repo\src\file",
+            repo,
+            Some("src")
+        ));
+        let unix = Path::new("/work");
+        assert!(!host_file_matches(
+            unix,
+            r"repo\file",
+            Path::new("/work/repo"),
+            None
+        ));
+    }
+
+    #[test]
+    fn tree_and_review_discovery_do_not_coalesce_identical_roots_across_servers() {
+        let a = PanelWorkspace {
+            server: ServerKey::new(),
+            root: "checkout".into(),
+        };
+        let b = PanelWorkspace {
+            server: ServerKey::new(),
+            root: a.root.clone(),
+        };
+        let mut requests = DiscoveryRequests::new();
+        let mut trees = QueryCache::new(4);
+        let Query::Missing(first) = requests.read(&mut trees, &a) else {
+            panic!()
+        };
+        let Query::Missing(second) = requests.read(&mut trees, &b) else {
+            panic!()
+        };
+        assert!(trees.fulfill(second, "server B"));
+        assert!(trees.fulfill(first, "server A"));
+        assert_eq!(trees.peek(&a).as_deref(), Some(&"server A"));
+        assert_eq!(trees.peek(&b).as_deref(), Some(&"server B"));
+        assert_ne!(
+            ReviewTarget::new(a.server, a.root, None, ReviewDiffSource::Staged),
+            ReviewTarget::new(b.server, b.root, None, ReviewDiffSource::Staged)
+        );
+    }
+
+    #[test]
     fn review_targets_separate_checkouts() {
         let staged = ReviewTarget::new(
+            ServerKey::LOCAL,
             "project".into(),
             Some("project/child".into()),
             ReviewDiffSource::Staged,
@@ -1922,6 +2059,7 @@ mod tests {
         assert_ne!(
             staged,
             ReviewTarget::new(
+                ServerKey::LOCAL,
                 "project".into(),
                 Some("project".into()),
                 ReviewDiffSource::Staged
@@ -1941,8 +2079,14 @@ mod tests {
 
     #[test]
     fn right_panel_state_isolated_by_session() {
-        let session_with_terminal = Uuid::new_v4();
-        let other_session = Uuid::new_v4();
+        let session_with_terminal = PanelSession {
+            server: ServerKey::LOCAL,
+            session_id: Uuid::new_v4(),
+        };
+        let other_session = PanelSession {
+            server: ServerKey::LOCAL,
+            session_id: Uuid::new_v4(),
+        };
         let terminal_id = Uuid::new_v4();
         let mut states = HashMap::new();
         let mut terminal_state = RightPanelSessionState::empty(true);
@@ -1950,6 +2094,7 @@ mod tests {
         terminal_state.active_surface = Some(0);
         terminal_state.review_width = Some(612.0);
         let target = ReviewTarget::new(
+            ServerKey::LOCAL,
             "app".into(),
             Some("app/child".into()),
             ReviewDiffSource::Staged,
@@ -1958,6 +2103,14 @@ mod tests {
         terminal_state.file_tree_width = 248.0;
         states.insert(session_with_terminal, terminal_state);
 
+        // Cloned stores may contain the exact same task and paths.
+        let other_server = PanelSession {
+            server: ServerKey::new(),
+            ..session_with_terminal
+        };
+        let isolated = RightPanelSessionState::take_or_closed(&mut states, other_server);
+        assert!(!isolated.visible && isolated.surfaces.is_empty());
+        assert_eq!(isolated.diff_target, ReviewTarget::default());
         let other_state = RightPanelSessionState::take_or_closed(&mut states, other_session);
         assert!(!other_state.visible);
         assert_eq!(other_state.review_width, None);
@@ -2038,30 +2191,31 @@ mod tests {
 
 impl Launcher {
     pub(super) fn open_transcript_link(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
-        self.open_transcript_link_from(target, None, cx)
+        self.open_host_link_from(self.server.applied_connection(), target, None, cx)
     }
 
-    pub(super) fn open_transcript_link_from(
+    pub(super) fn open_host_link_from(
         &mut self,
+        source: server::Connection,
         target: &str,
         base: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.open_host_preview(target, cx) {
+        if md::host::external(target) {
+            return false;
+        }
+        if self.open_host_preview(&source, target, cx) {
             return true;
         }
         if let Some(url) = md::host::bare_preview(target) {
-            return self.open_host_preview(url.as_str(), cx);
-        }
-        if md::host::external(target) {
-            return false;
+            return self.open_host_preview(&source, url.as_str(), cx);
         }
         let Some(target) = md::host::file_target(target) else {
             self.show_warning_toast(tr!("files.link_unsupported"));
             cx.notify();
             return true;
         };
-        self.resolve_host_target(target, base, false, cx);
+        self.resolve_host_target(source, target, base, false, cx);
         true
     }
 
@@ -2069,6 +2223,7 @@ impl Launcher {
         // A tool result contains a filesystem name, not a Markdown URL.
         // Keep literal percent escapes and line-looking suffixes unchanged.
         self.resolve_host_target(
+            self.server.applied_connection(),
             md::host::FileTarget {
                 path: path.into(),
                 location: None,
@@ -2082,6 +2237,7 @@ impl Launcher {
     pub(super) fn browse_host_files(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.pick_host_path(HostPickerMode::File, path, cx, |this, path, cx| {
             this.resolve_host_target(
+                this.server.applied_connection(),
                 md::host::FileTarget {
                     path,
                     location: None,
@@ -2097,6 +2253,7 @@ impl Launcher {
     /// paths to the OS, including missing, disallowed and out-of-root paths.
     fn resolve_host_target(
         &mut self,
+        source: server::Connection,
         target: md::host::FileTarget,
         base: Option<PathBuf>,
         download: bool,
@@ -2105,14 +2262,17 @@ impl Launcher {
         use launcher_client::{WorkspaceClient, WorkspaceOperation, WorkspaceResult};
         let (Some(root), Some(session)) = (
             self.selected_workspace_path().map(Path::to_owned),
-            self.state.selected_session,
+            self.selected_panel_session(),
         ) else {
             self.show_warning_toast(tr!("files.no_project_is_open"));
             cx.notify();
             return;
         };
-        let client = self.daemon.client();
-        if !client
+        if !self.server.accepts(&source) {
+            return;
+        }
+        if !source
+            .client
             .daemon_info()
             .capabilities
             .iter()
@@ -2130,7 +2290,7 @@ impl Launcher {
             path: target.path,
             image: false,
         };
-        let workspace = WorkspaceClient::new(client.clone());
+        let workspace = WorkspaceClient::new(source.client.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2138,10 +2298,9 @@ impl Launcher {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.host_navigation != request
-                    || this.state.selected_session != Some(session)
+                    || this.selected_panel_session() != Some(session)
                     || this.selected_workspace_path() != Some(root.as_path())
-                    || !client.same_connection(&this.daemon.client())
-                    || client.is_disconnected()
+                    || !this.server.accepts(&source)
                 {
                     return;
                 }
@@ -2179,8 +2338,22 @@ impl Launcher {
         .detach();
     }
 
+    fn panel_session(&self, session_id: Uuid) -> PanelSession {
+        PanelSession {
+            server: self.server.key(),
+            session_id,
+        }
+    }
+
+    pub(super) fn selected_panel_session(&self) -> Option<PanelSession> {
+        self.server
+            .state
+            .selected_session
+            .map(|id| self.panel_session(id))
+    }
+
     pub(super) fn store_selected_right_panel_state(&mut self) {
-        let Some(session_id) = self.state.selected_session else {
+        let Some(session_id) = self.selected_panel_session() else {
             return;
         };
         // Park only unsaved text. Tabs still remember their paths, so a clean
@@ -2192,10 +2365,9 @@ impl Launcher {
     }
 
     pub(super) fn restore_right_panel_state(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        let state = RightPanelSessionState::take_or_closed(
-            &mut self.right_panel_session_states,
-            session_id,
-        );
+        let session = self.panel_session(session_id);
+        let state =
+            RightPanelSessionState::take_or_closed(&mut self.right_panel_session_states, session);
         self.replace_active_right_panel_state(state);
         self.right_panel_diff_filter
             .update(cx, |input, cx| input.clear(cx));
@@ -2204,7 +2376,7 @@ impl Launcher {
         // its match list means nothing here, and restored editors may carry
         // washes stored mid-search.
         self.reset_file_search_for_session(cx);
-        self.state.right_panel_visible = self.right_panel_visible;
+        self.device.edit().right_panel_visible = self.right_panel_visible;
         self.refresh_workspace_surfaces(cx);
         self.ensure_right_panel_terminals(cx);
         self.retain_right_panel_browsers();
@@ -2215,18 +2387,19 @@ impl Launcher {
     }
 
     pub(super) fn remove_right_panel_session_state(&mut self, session_id: Uuid) {
-        let state = if self.state.selected_session == Some(session_id) {
+        let state = if self.server.state.selected_session == Some(session_id) {
             self.dismiss_commit_dialog();
             let state = self.take_active_right_panel_state();
             self.replace_active_right_panel_state(RightPanelSessionState::empty(false));
             Some(state)
         } else {
-            self.right_panel_session_states.remove(&session_id)
+            let session = self.panel_session(session_id);
+            self.right_panel_session_states.remove(&session)
         };
         if let Some(state) = state {
             for surface in &state.surfaces {
                 if let Some(terminal_id) = surface.terminal_id() {
-                    self.terminal_page.clear_directory_terminals();
+                    self.server.directory_terminals.clear();
                     self.right_panel_terminals.remove(&terminal_id);
                 }
                 if let Some(browser_id) = surface.browser_id() {
@@ -2266,6 +2439,8 @@ impl Launcher {
         self.right_panel_tabs_scroll_handle = state.tabs_scroll_handle;
         self.right_panel_pending_tab_reveal = state.pending_tab_reveal;
         self.right_panel_expanded_paths = state.expanded_paths;
+        self.clear_file_preview();
+        self.right_panel_tree_workspace = None;
         self.right_panel_working_tree = Arc::default();
         self.right_panel_files_list.reset(0);
         self.right_panel_files_cursor = 0;
@@ -2342,21 +2517,26 @@ impl Launcher {
 
     /// A checkout may also be open in another task, or be a nested repository
     /// in this task. Check editors at activation time, not in each painted row.
-    pub(super) fn repository_has_unsaved_files(&self, root: &Path) -> bool {
+    fn unsaved_workspace_files(&self) -> impl Iterator<Item = (&Path, &str)> {
+        let source = self.server.applied_connection();
+        let key = source.key();
         self.right_panel_file_editors
             .iter()
             .chain(
                 self.right_panel_session_states
-                    .values()
-                    .flat_map(|panel| &panel.file_editors),
+                    .iter()
+                    .filter(move |(session, _)| session.server == key)
+                    .flat_map(|(_, panel)| &panel.file_editors),
             )
-            .any(|(path, editor)| {
-                editor.dirty
-                    && editor.workspace.as_deref().is_some_and(|workspace| {
-                        self.repository_root(workspace) == root
-                            || workspace.join(path).starts_with(root)
-                    })
-            })
+            .filter(move |(_, editor)| editor.dirty && editor.on_connection(&source))
+            .filter_map(|(path, editor)| Some((editor.workspace.as_deref()?, path.as_str())))
+    }
+
+    pub(super) fn repository_has_unsaved_files(&self, root: &Path) -> bool {
+        self.unsaved_workspace_files().any(|(workspace, path)| {
+            self.repository_root(workspace) == root
+                || host_file_matches(workspace, path, root, None)
+        })
     }
 
     pub(super) fn repository_file_has_unsaved_edits(
@@ -2364,21 +2544,8 @@ impl Launcher {
         root: &Path,
         relative_path: &str,
     ) -> bool {
-        let target = root.join(relative_path);
-        self.right_panel_file_editors
-            .iter()
-            .chain(
-                self.right_panel_session_states
-                    .values()
-                    .flat_map(|panel| &panel.file_editors),
-            )
-            .any(|(path, editor)| {
-                editor.dirty
-                    && editor
-                        .workspace
-                        .as_deref()
-                        .is_some_and(|workspace| workspace.join(path) == target)
-            })
+        self.unsaved_workspace_files()
+            .any(|(workspace, path)| host_file_matches(workspace, path, root, Some(relative_path)))
     }
 
     fn right_panel_surface_is_dirty(&self, surface: &RightPanelSurface) -> bool {
@@ -2554,7 +2721,7 @@ impl Launcher {
             return;
         }
         let path = path.to_owned();
-        let session = self.state.selected_session;
+        let session = self.selected_panel_session();
         let id = editor.state.entity_id();
         let epoch = editor.read_epoch;
         let decision = window.prompt(
@@ -2574,7 +2741,7 @@ impl Launcher {
             let _ = launcher.update(cx, |launcher, cx| {
                 // A delayed confirmation cannot authorize deleting a new edit,
                 // another session's file or the replacement tab at this index.
-                if launcher.state.selected_session == session
+                if launcher.selected_panel_session() == session
                     && last_file_tab_path(
                         &launcher.right_panel_surfaces,
                         launcher.right_panel_files_selected_path.as_deref(),
@@ -2586,6 +2753,7 @@ impl Launcher {
                     && editor.dirty
                     && !editor.saves.active
                 {
+                    launcher.editor_activity.changed();
                     editor.discard_local_draft(cx);
                     launcher.right_panel_file_editors.remove(&path);
                     launcher.close_right_panel_surface(index, cx);
@@ -2601,9 +2769,7 @@ impl Launcher {
         }
         if let Some(terminal_id) = self.right_panel_surfaces[index].terminal_id() {
             if let Some(view) = self.right_panel_terminals.get(&terminal_id) {
-                self.terminal_page
-                    .directory_terminals
-                    .invalidate(&view.read(cx).working_directory().to_owned());
+                self.server.directory_terminals.invalidate(view.read(cx));
             }
             self.right_panel_terminals.remove(&terminal_id);
         }
@@ -2671,7 +2837,7 @@ impl Launcher {
                 window.focus(&focus_handle, cx);
             }
         } else {
-            crate::platform::hide_window(window);
+            self.close_workbench(window, cx);
         }
     }
 
@@ -2861,10 +3027,18 @@ impl Launcher {
         // Tab titles and toolbar state live on the browser entity; the panel
         // chrome re-renders when they move.
         cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        let session = self.selected_panel_session();
         cx.subscribe(
             &browser,
-            |this, _, event: &crate::browser::HostNavigation, cx| {
-                this.open_transcript_link(&event.0, cx);
+            move |this, _, event: &crate::browser::HostNavigation, cx| {
+                if this.selected_panel_session() == session
+                    && this
+                        .active_right_panel_surface()
+                        .and_then(RightPanelSurface::browser_id)
+                        == Some(browser_id)
+                {
+                    this.open_transcript_link(&event.0, cx);
+                }
             },
         )
         .detach();
@@ -3057,10 +3231,14 @@ impl Launcher {
             self.right_panel_terminals.remove(&terminal_id);
             return;
         };
-        let matches_project = self
-            .right_panel_terminals
-            .get(&terminal_id)
-            .is_some_and(|terminal| terminal.read(cx).working_directory() == working_directory);
+        let matches_project =
+            self.right_panel_terminals
+                .get(&terminal_id)
+                .is_some_and(|terminal| {
+                    let view = terminal.read(cx);
+                    view.server_key() == self.server.key()
+                        && view.working_directory() == working_directory
+                });
         if !matches_project {
             let terminal = {
                 // The tab keeps its focus across worktree changes. Its old
@@ -3070,12 +3248,10 @@ impl Launcher {
                     .get(&terminal_id)
                     .map(|previous| {
                         let view = previous.read(cx);
-                        self.terminal_page
-                            .directory_terminals
-                            .invalidate(&view.working_directory().to_owned());
+                        self.server.directory_terminals.invalidate(view);
                         view.focus_handle(cx)
                     });
-                self.build_daemon_terminal(working_directory, Uuid::new_v4(), None, focus, cx)
+                self.build_daemon_terminal(working_directory, None, focus, cx)
             };
             self.right_panel_terminals.insert(terminal_id, terminal);
         }
@@ -3416,7 +3592,8 @@ impl Launcher {
         let project = self.selected_project().filter(|p| !p.is_projectless());
         let workspace = project.map(|project| {
             let root = self.selected_workspace_path().unwrap_or(&project.path);
-            let path = super::settings::abbreviate_home_path(root, self.home_directory.as_deref());
+            let path =
+                super::settings::abbreviate_home_path(root, self.server.home_directory.as_deref());
             let absolute = root.to_string_lossy().into_owned();
             let copy = icon_button("copy-workspace-path", "icons/copy.svg", theme)
                 .track_focus(&self.transcript_control_focus("copy-workspace-path", cx))
@@ -3862,7 +4039,7 @@ impl Launcher {
         // language always shows source.
         let is_markdown = file_highlighter_language(&relative_path) == "markdown";
         let source = self.host_source.as_ref().is_some_and(|(session, path)| {
-            Some(*session) == self.state.selected_session && path == &relative_path
+            Some(*session) == self.selected_panel_session() && path == &relative_path
         });
         // A parked edit may outlive its checkout. Never resolve its Markdown
         // or a download against an identically named file on a new host.
@@ -3872,7 +4049,7 @@ impl Launcher {
             .is_some_and(|editor| {
                 editor.host_changed || editor.workspace.as_deref() != self.selected_workspace_path()
             });
-        let preview = is_markdown && !moved && self.state.markdown_preview && !source;
+        let preview = is_markdown && !moved && self.device.read().markdown_preview && !source;
         let raster = relative_path.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
@@ -3908,7 +4085,7 @@ impl Launcher {
                 .host_location
                 .as_ref()
                 .is_some_and(|(session, path, _, _)| {
-                    Some(*session) == self.state.selected_session && path == &relative_path
+                    Some(*session) == self.selected_panel_session() && path == &relative_path
                 })
                 && self
                     .right_panel_file_editors
@@ -3997,6 +4174,7 @@ impl Launcher {
                                 .on_activation(cx, |this, _, cx| {
                                     if let Some(path) = this.visible_right_panel_file_path() {
                                         this.resolve_host_target(
+                                            this.server.applied_connection(),
                                             md::host::FileTarget {
                                                 path: path.into(),
                                                 location: None,
@@ -4047,7 +4225,11 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> (Entity<TextInput>, bool, bool) {
         if let Some(editor) = self.right_panel_file_editors.get(relative_path) {
-            return (editor.state.clone(), editor.version.is_some(), editor.dirty);
+            return (
+                editor.state.clone(),
+                editor.writable(&self.server, self.selected_workspace_path()),
+                editor.dirty,
+            );
         }
 
         // Reached from `render`, so the file cannot be read here. The editor
@@ -4112,6 +4294,7 @@ impl Launcher {
                         cx.notify();
                     }
                     if dirty || changed {
+                        this.editor_activity.changed();
                         // A clean editor may be pruned immediately. Its
                         // deferred clear must survive that eviction.
                         editor.sync_draft(!dirty, cx);
@@ -4131,11 +4314,19 @@ impl Launcher {
         .detach();
 
         let focused_path = relative_path.to_owned();
-        cx.subscribe(&state, move |this: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Focus) {
-                this.reload_right_panel_file_if_clean(focused_path.as_str(), cx);
-            }
-        })
+        cx.subscribe(
+            &state,
+            move |this: &mut Self, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Focus)
+                    && this
+                        .right_panel_file_editors
+                        .get(&focused_path)
+                        .is_some_and(|editor| editor.state == state)
+                {
+                    this.reload_right_panel_file_if_clean(focused_path.as_str(), cx);
+                }
+            },
+        )
         .detach();
 
         self.read_right_panel_file_into_editor(relative_path.to_owned(), cx);
@@ -4153,12 +4344,18 @@ impl Launcher {
         let project_path = self
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf);
-        let (Some(project_path), Some(session_id)) = (project_path, self.state.selected_session)
+        let (Some(project_path), Some(session_id)) = (project_path, self.selected_panel_session())
         else {
             // Nothing to read from. Say so in the editor rather than leaving it
             // looking like an empty file.
-            if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
+            if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path)
+                && !editor.dirty
+            {
+                editor.read_epoch = editor.read_epoch.wrapping_add(1);
                 editor.reading = false;
+                editor.source = None;
+                editor.draft = None;
+                editor.workspace = None;
                 editor.disk_content = tr!("files.no_project_is_open");
                 editor.version = None;
                 let state = editor.state.clone();
@@ -4170,6 +4367,19 @@ impl Launcher {
             }
             return;
         };
+        if self
+            .right_panel_file_editors
+            .get(&relative_path)
+            .is_some_and(|editor| {
+                !editor.dirty
+                    && editor
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|old| old != &project_path)
+            })
+        {
+            self.clear_file_preview();
+        }
         let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) else {
             return;
         };
@@ -4198,8 +4408,8 @@ impl Launcher {
         editor.read_epoch = editor.read_epoch.wrapping_add(1);
         let epoch = editor.read_epoch;
         let editor_id = editor.state.entity_id();
-        let client = self.daemon.client();
-        let workspace = launcher_client::WorkspaceClient::new(client.clone());
+        let source = self.server.applied_connection();
+        let workspace = launcher_client::WorkspaceClient::new(source.client.clone());
 
         cx.spawn(async move |launcher, cx| {
             let read = cx
@@ -4212,7 +4422,8 @@ impl Launcher {
                 .await;
             launcher
                 .update(cx, |launcher, cx| {
-                    if launcher.state.selected_session != Some(session_id)
+                    if launcher.selected_panel_session() != Some(session_id)
+                        || !launcher.server.accepts(&source)
                         || launcher
                             .selected_workspace_path()
                             .is_none_or(|path| path != project_path)
@@ -4232,21 +4443,19 @@ impl Launcher {
                     editor.reading = false;
                     // An edit landed while the read was in flight; the user's text
                     // wins over the copy on disk.
-                    if editor.dirty
-                        || client.is_disconnected()
-                        || !client.same_connection(&launcher.daemon.client())
-                    {
+                    if editor.dirty {
                         return;
                     }
-                    editor.source = Some(client.clone());
+                    editor.source = Some(source.clone());
                     if version.is_some() {
                         if editor
                             .draft
                             .as_ref()
-                            .is_none_or(|draft| !draft.matches(&client, &project_path))
+                            .is_none_or(|draft| !draft.matches(&source, &project_path))
                         {
                             editor.draft = editor_draft::DraftWriter::new(
-                                client,
+                                source,
+                                &launcher.editor_activity,
                                 project_path.clone(),
                                 PathBuf::from(&relative_path),
                                 cx,
@@ -4297,7 +4506,7 @@ impl Launcher {
         const GUTTER_PAD_RIGHT: f32 = 8.0;
         const CONTENT_PAD_TOP: f32 = 6.0;
 
-        let text_size = self.state.code_font_size;
+        let text_size = self.device.read().code_font_size;
         let line_height = (text_size * 1.5).round();
 
         // An open find bar follows whichever file this body is showing; a
@@ -4410,18 +4619,28 @@ impl Launcher {
     /// choice follows the user across files and sessions.
     fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
         let forced_source = self.host_source.take().is_some_and(|(session, path)| {
-            Some(session) == self.state.selected_session
+            Some(session) == self.selected_panel_session()
                 && self.visible_right_panel_file_path().as_ref() == Some(&path)
         });
-        self.state.markdown_preview = forced_source || !self.state.markdown_preview;
-        self.save();
+        {
+            let mut prefs = self.device.edit();
+            prefs.markdown_preview = forced_source || !prefs.markdown_preview;
+        }
+        self.save_device_preferences();
         cx.notify();
+    }
+
+    fn clear_file_preview(&mut self) {
+        self.file_preview_markdown.get_mut().take();
+        self.file_preview_selection.clear();
+        self.file_preview_scroll_handle
+            .set_offset(Default::default());
     }
 
     /// The rendered-markdown alternative to the editor body, shown while the
     /// global preview toggle is on. It renders the editor's current text —
     /// unsaved edits included — with the transcript's markdown engine; the
-    /// parse is cached per path, so re-rendering an unchanged document costs
+    /// parse is cached per editor, so re-rendering an unchanged document costs
     /// `Rc` clones, not a re-parse. Reads only in-memory editor state: the
     /// render path may not touch the filesystem.
     fn render_file_markdown_preview(
@@ -4433,8 +4652,10 @@ impl Launcher {
         let theme = Theme::current(cx);
         let palette = MarkdownPalette::from_theme(&theme);
         let mut cache = self.file_preview_markdown.borrow_mut();
-        if !matches!(cache.as_ref(), Some((cached, _)) if cached == relative_path) {
-            *cache = Some((relative_path.to_owned(), MarkdownView::document()));
+        let id = editor_state.entity_id();
+        if !matches!(cache.as_ref(), Some((cached, _)) if *cached == id) {
+            self.file_preview_selection.clear();
+            *cache = Some((id, MarkdownView::document()));
         }
         let (_, view) = cache.as_mut().expect("entry ensured above");
         view.set_text(editor_state.read(cx).content(), false);
@@ -4443,18 +4664,31 @@ impl Launcher {
             .selected_workspace_path()
             .and_then(|root| md::host::parent(&root.to_string_lossy(), relative_path));
         let link_base = base.clone();
+        let source = self.server.applied_connection();
+        let preferences = self.device.read();
         let mut ctx = MarkdownCtx::new(
             format!("file-preview-{relative_path}"),
             &palette,
-            MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size),
+            MarkdownMetrics::document(preferences.ui_font_size, preferences.code_font_size),
             self.file_preview_selection.clone(),
         )
-        .with_math_enabled(self.state.render_math)
+        .with_math_enabled(preferences.render_math)
         .with_math_context_menu(self.menu_handle("file-preview-math", cx))
         .with_link_handler(Rc::new(move |target, _, cx| {
             let handled = launcher
                 .update(cx, |launcher, cx| {
-                    launcher.open_transcript_link_from(target, link_base.clone(), cx)
+                    if launcher
+                        .visible_right_panel_file_path()
+                        .and_then(|path| launcher.right_panel_file_editors.get(&path))
+                        .is_none_or(|editor| {
+                            editor.state.entity_id() != id
+                                || editor.host_changed
+                                || editor.workspace.as_deref() != launcher.selected_workspace_path()
+                        })
+                    {
+                        return true;
+                    }
+                    launcher.open_host_link_from(source.clone(), target, link_base.clone(), cx)
                 })
                 .unwrap_or(true);
             if !handled {
@@ -4546,16 +4780,20 @@ impl Launcher {
         let (Some(relative_path), Some(project_path), Some(session_id)) = (
             self.visible_right_panel_file_path(),
             self.selected_workspace_path().map(Path::to_owned),
-            self.state.selected_session,
+            self.selected_panel_session(),
         ) else {
             return;
         };
         let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) else {
             return;
         };
-        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
+        let source = self.server.applied_connection();
+        let workspace = launcher_client::WorkspaceClient::supervised(&self.server.daemon);
         if editor.workspace.as_deref() != Some(&project_path)
-            || !editor.belongs_to(workspace.connection())
+            || editor.host_changed
+            || !editor.on_connection(&source)
+            || !source.client.same_connection(workspace.connection())
+            || source.client.is_disconnected()
         {
             self.show_warning_toast(tr!("files.workspace_changed"));
             cx.notify();
@@ -4580,7 +4818,10 @@ impl Launcher {
         editor.dirty = true;
         editor.read_epoch = editor.read_epoch.wrapping_add(1);
         let editor_id = editor.state.entity_id();
+        self.editor_activity.changed();
+        let write = self.editor_activity.begin_write();
         cx.spawn(async move |launcher, cx| {
+            let _write = write;
             loop {
                 let (saved, result) = cx
                     .background_executor()
@@ -4589,29 +4830,22 @@ impl Launcher {
                         let relative_path = PathBuf::from(&relative_path);
                         let workspace = workspace.clone();
                         async move {
-                            let result = workspace
-                                .request(launcher_client::WorkspaceOperation::WriteTextFile {
-                                    root,
-                                    relative_path,
-                                    content: content.clone(),
-                                    expected_version: Some(version),
-                                })
-                                .and_then(|response| match response {
-                                    launcher_client::WorkspaceResult::TextFileWritten {
-                                        version,
-                                    } => Ok(version),
-                                    _ => anyhow::bail!(
-                                        "the daemon returned an invalid file response"
-                                    ),
-                                });
+                            let result = write_right_panel_file(
+                                &workspace,
+                                root,
+                                relative_path,
+                                version,
+                                content.clone(),
+                            );
                             (content, result)
                         }
                     })
                     .await;
                 let next = launcher.update(cx, |launcher, cx| {
-                    let active = launcher.state.selected_session == Some(session_id);
-                    if result.is_ok() {
-                        launcher.repository_card.invalidate(&project_path);
+                    let current = launcher.server.accepts(&source);
+                    let active = launcher.selected_panel_session() == Some(session_id);
+                    if current && result.is_ok() {
+                        launcher.invalidate_repositories(&project_path);
                     }
                     // Switching sessions parks this exact editor. Its save must
                     // still advance its own baseline, never a same-named tab.
@@ -4624,8 +4858,16 @@ impl Launcher {
                             .and_then(|panel| panel.file_editors.get_mut(&relative_path))
                     }?;
                     if editor.state.entity_id() != editor_id
+                        || !editor.on_connection(&source)
                         || editor.workspace.as_ref() != Some(&project_path)
                     {
+                        return None;
+                    }
+                    if !current {
+                        // Release the old editor's save button while offline.
+                        // A rebound editor has already failed the socket check.
+                        editor.saves.disconnect();
+                        cx.notify();
                         return None;
                     }
                     let next = match result {
@@ -4935,7 +5177,7 @@ impl Launcher {
             )
             .child(crate::ui::list_hints::keep_item_height_hints(
                 &self.right_panel_diff_list_state,
-                px(DiffRowStyle::review(self.state.code_font_size).row_height),
+                px(DiffRowStyle::review(self.device.read().code_font_size).row_height),
             ))
             .when_some(sticky_header, |container, header| container.child(header))
             .child(scrollbar::vertical(
@@ -5071,7 +5313,7 @@ impl Launcher {
             return div().into_any_element();
         };
         let theme = Theme::current(cx);
-        let style = DiffRowStyle::review(self.state.code_font_size);
+        let style = DiffRowStyle::review(self.device.read().code_font_size);
         // Chrome rows keep their gutters flush with the code rows'.
         let gutter_width = style.gutter_width();
 
@@ -5644,6 +5886,19 @@ impl Launcher {
         )
     }
 
+    /// A reconnect replaces the socket even when all paths, state IDs and
+    /// versions match. Old acknowledgements must not retire new requests.
+    pub(super) fn reset_workspace_surfaces(&mut self, cx: &mut Context<Self>) {
+        self.clear_file_preview();
+        self.right_panel_tree_workspace = None;
+        self.publish_working_tree(Arc::default());
+        self.working_trees.clear();
+        self.working_tree_requests = DiscoveryRequests::new();
+        self.right_panel_diff_requests = DiscoveryRequests::new();
+        self.reset_review_content(cx);
+        self.refresh_workspace_surfaces(cx);
+    }
+
     /// Re-reads whichever workspace surface is on screen.
     pub(super) fn refresh_workspace_surfaces(&mut self, cx: &mut Context<Self>) {
         if !self.right_panel_visible {
@@ -5655,7 +5910,7 @@ impl Launcher {
                 // Hidden logs do not keep the event pump awake. Revisit
                 // buffered output when a tab or session becomes visible.
                 if self.background_output_refresh_delay().is_some() {
-                    signal_event_pump(&self.event_wake_tx);
+                    signal_event_pump(&self.server.event_wake_tx);
                 }
             }
             Some(RightPanelSurface::Files | RightPanelSurface::File(_)) => {
@@ -5692,27 +5947,37 @@ impl Launcher {
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf)
         else {
+            self.right_panel_tree_workspace = None;
             self.publish_working_tree(Arc::default());
             return;
         };
+        let source = self.server.applied_connection();
+        let key = PanelWorkspace {
+            server: source.key(),
+            root: project_path,
+        };
+        if self.right_panel_tree_workspace.as_ref() != Some(&key) {
+            self.right_panel_tree_workspace = Some(key.clone());
+            self.publish_working_tree(Arc::default());
+        }
         // The tree on disk moves under us, and the expanded set may just have
         // changed, so a cached listing is only good until something asks again.
-        self.working_trees.invalidate(&project_path);
+        self.working_trees.invalidate(&key);
         match self
             .working_tree_requests
-            .read(&mut self.working_trees, &project_path)
+            .read(&mut self.working_trees, &key)
         {
             Query::Ready(entries) => self.publish_working_tree(entries),
             Query::Pending => {}
             Query::Missing(token) => {
-                let session_id = self.state.selected_session;
+                let session_id = self.selected_panel_session();
                 let expanded = self.right_panel_expanded_paths.clone();
-                let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
+                let workspace = launcher_client::WorkspaceClient::new(source.client.clone());
                 cx.spawn(async move |launcher, cx| {
                     let entries = cx
                         .background_executor()
                         .spawn({
-                            let path = project_path.clone();
+                            let path = key.root.clone();
                             async move {
                                 match workspace.request(
                                     launcher_client::WorkspaceOperation::ListTree {
@@ -5742,18 +6007,22 @@ impl Launcher {
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
+                            if !launcher.server.accepts(&source) {
+                                return;
+                            }
                             let deferred = launcher.working_tree_requests.finish(&token);
                             if launcher.working_trees.fulfill(token, entries)
-                                && launcher.state.selected_session == session_id
-                                && launcher.selected_workspace_path()
-                                    == Some(project_path.as_path())
-                                && let Some(entries) = launcher.working_trees.peek(&project_path)
+                                && launcher.selected_panel_session() == session_id
+                                && launcher.selected_workspace_path() == Some(key.root.as_path())
+                                && let Some(entries) = launcher.working_trees.peek(&key)
                             {
                                 launcher.publish_working_tree(entries);
                                 cx.notify();
                             }
-                            if deferred.as_deref().is_some_and(|path| {
-                                launcher.selected_workspace_path() == Some(path)
+                            if deferred.is_some_and(|deferred| {
+                                deferred.server == launcher.server.key()
+                                    && launcher.selected_workspace_path()
+                                        == Some(deferred.root.as_path())
                             }) && launcher.right_panel_visible
                                 && matches!(
                                     launcher.active_right_panel_surface(),
@@ -5806,13 +6075,19 @@ impl Launcher {
         let Some(workspace) = self.review_workspace() else {
             return;
         };
-        let repository = repository.or_else(|| self.repository_card.default_root(&workspace));
-        self.set_review_target(ReviewTarget::new(workspace, repository, source), cx);
+        let repository =
+            repository.or_else(|| self.server.git.repositories.default_root(&workspace));
+        self.set_review_target(
+            ReviewTarget::new(self.server.key(), workspace, repository, source),
+            cx,
+        );
         self.open_right_panel_surface(RightPanelSurface::Diff, cx);
     }
 
     pub(super) fn active_review_repository(&self) -> Option<&Path> {
-        if self.active_right_panel_surface() == Some(&RightPanelSurface::Diff) {
+        if self.active_right_panel_surface() == Some(&RightPanelSurface::Diff)
+            && self.right_panel_diff_target.server == Some(self.server.key())
+        {
             self.right_panel_diff_target.repository.as_deref()
         } else {
             None
@@ -5878,12 +6153,17 @@ impl Launcher {
         ) {
             return;
         }
-        if self.right_panel_diff_target.workspace != workspace
+        if self.right_panel_diff_target.server != Some(self.server.key())
+            || self.right_panel_diff_target.workspace != workspace
             || self.right_panel_diff_target.repository.is_none()
         {
             self.refresh_right_panel_diff(cx);
         } else if let Some(root) = &self.right_panel_diff_target.repository
-            && self.repository_card.repository_missing(workspace, root)
+            && self
+                .server
+                .git
+                .repositories
+                .repository_missing(workspace, root)
         {
             self.reset_review_content(cx);
             self.right_panel_diff_error = Some(tr!("repositories.unavailable"));
@@ -5897,29 +6177,39 @@ impl Launcher {
             self.right_panel_diff_error = Some(tr!("diff.unavailable"));
             return;
         };
-        let session_id = self.state.selected_session;
+        let session_id = self.selected_panel_session();
         let mut target = self.right_panel_diff_target.clone();
-        if target.workspace != project_path {
-            target = ReviewTarget::new(project_path.clone(), None, ReviewDiffSource::Uncommitted);
+        if target.server != Some(self.server.key()) || target.workspace != project_path {
+            target = ReviewTarget::new(
+                self.server.key(),
+                project_path.clone(),
+                None,
+                ReviewDiffSource::Uncommitted,
+            );
         }
         if target.repository.is_none()
             && self.selected_project().is_some_and(|p| !p.is_projectless())
         {
             self.request_repository_snapshot(&project_path, cx);
-            if !self.repository_card.has_snapshot(&project_path) {
+            if !self.server.git.repositories.has_snapshot(&project_path) {
                 self.set_review_target(target, cx);
                 self.right_panel_diff_loading = true;
                 cx.notify();
                 return;
             }
-            target.repository = self.repository_card.default_root(&project_path);
+            target.repository = self.server.git.repositories.default_root(&project_path);
         }
         self.set_review_target(target.clone(), cx);
         self.right_panel_diff_generation = self.right_panel_diff_generation.wrapping_add(1);
         self.right_panel_diff_loading = true;
         self.right_panel_diff_error = None;
         cx.notify();
-        if !self.right_panel_diff_requests.begin(&project_path) {
+        let origin = self.server.applied_connection();
+        let key = PanelWorkspace {
+            server: origin.key(),
+            root: project_path,
+        };
+        if !self.right_panel_diff_requests.begin(&key) {
             return;
         }
         let generation = self.right_panel_diff_generation;
@@ -5932,12 +6222,12 @@ impl Launcher {
             .map_or_else(HashSet::new, |snapshot| {
                 review_diff_directory_paths(&snapshot.files)
             });
-        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
+        let workspace = launcher_client::WorkspaceClient::new(origin.client.clone());
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
                 .spawn({
-                    let project_path = project_path.clone();
+                    let project_path = key.root.clone();
                     async move {
                         match workspace.request(
                             launcher_client::WorkspaceOperation::CollectReviewDiff {
@@ -5958,19 +6248,22 @@ impl Launcher {
                 .await;
             launcher
                 .update(cx, |launcher, cx| {
-                    if let Some(deferred) =
-                        launcher.right_panel_diff_requests.finish_key(&project_path)
+                    if !launcher.server.accepts(&origin) {
+                        return;
+                    }
+                    if let Some(deferred) = launcher.right_panel_diff_requests.finish_key(&key)
+                        && launcher.server.key() == deferred.server
                         && launcher.right_panel_visible
                         && launcher.active_right_panel_surface() == Some(&RightPanelSurface::Diff)
-                        && launcher.review_workspace() == Some(deferred)
+                        && launcher.review_workspace() == Some(deferred.root)
                     {
                         launcher.refresh_right_panel_diff(cx);
                         return;
                     }
-                    let still_current = launcher.state.selected_session == session_id
+                    let still_current = launcher.selected_panel_session() == session_id
                         && launcher.right_panel_diff_generation == generation
                         && launcher.right_panel_diff_target == target
-                        && launcher.review_workspace().as_ref() == Some(&project_path);
+                        && launcher.review_workspace().as_ref() == Some(&key.root);
                     if !still_current {
                         return;
                     }

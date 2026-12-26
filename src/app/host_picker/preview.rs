@@ -216,7 +216,7 @@ impl Launcher {
         };
         let path = item.entry.absolute_path.clone();
         let request = Uuid::new_v4();
-        let client = WorkspaceClient::new(picker.client.clone());
+        let client = WorkspaceClient::new(picker.source.client.clone());
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(150))

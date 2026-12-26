@@ -614,7 +614,7 @@ impl Launcher {
         let Some(token) = fetch else {
             return;
         };
-        let client = self.daemon.client();
+        let client = self.server.daemon.client();
         let search =
             StateStore::session_message_search(client.clone(), query.clone(), MESSAGE_SEARCH_LIMIT);
         cx.spawn(async move |this, cx| {
@@ -640,7 +640,8 @@ impl Launcher {
                 .spawn(async move { search().unwrap_or_default() })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !client.same_connection(&this.daemon.client()) || client.is_disconnected() {
+                if !client.same_connection(&this.server.daemon.client()) || client.is_disconnected()
+                {
                     this.command_palette.message_searches.abandon(token);
                     return;
                 }
@@ -882,6 +883,7 @@ impl Launcher {
 
     fn command_palette_task_candidates(&self) -> Vec<CommandPaletteItem> {
         let projects = self
+            .server
             .state
             .projects
             .iter()
@@ -895,7 +897,7 @@ impl Launcher {
                 )
             })
             .collect::<HashMap<_, _>>();
-        self.state
+        self.server.state
             .sessions
             .iter()
             .filter(|session| session.has_started())
@@ -918,7 +920,7 @@ impl Launcher {
                 if let Some(branch) = branch {
                     details.push(format!("#{branch}"));
                 }
-                if Some(session.id) == self.state.selected_session {
+                if Some(session.id) == self.server.state.selected_session {
                     details.push(tr!("command_palette.current"));
                 }
                 let detail = details.join(" · ");
@@ -956,7 +958,7 @@ impl Launcher {
             .provider_sessions
             .iter()
             .filter(|native| {
-                !self.state.sessions.iter().any(|session| {
+                !self.server.state.sessions.iter().any(|session| {
                     session.provider_cursor.as_ref().is_some_and(|cursor| {
                         cursor.provider() == native.provider()
                             && cursor.native_id() == native.cursor.native_id()
@@ -1016,7 +1018,7 @@ impl Launcher {
             .into_iter()
             .filter(|provider| {
                 *provider == self.command_palette.resume_provider
-                    || !self.state.disabled_providers.contains(provider)
+                    || !self.server.state.disabled_providers.contains(provider)
             })
             .enumerate()
             .map(|(order, provider)| CommandPaletteItem {
@@ -1313,7 +1315,7 @@ impl Launcher {
             .or_else(|| {
                 ProviderKind::ALL
                     .into_iter()
-                    .find(|provider| !self.state.disabled_providers.contains(provider))
+                    .find(|provider| !self.server.state.disabled_providers.contains(provider))
             })
             .unwrap_or_default()
     }
@@ -1352,7 +1354,7 @@ impl Launcher {
         self.refresh_command_palette_results("", false, cx);
         cx.notify();
 
-        let client = self.daemon.client();
+        let client = self.server.daemon.client();
         self.command_palette.provider_source = Some(client.clone());
         let fetch =
             StateStore::provider_sessions(client.clone(), provider, PROVIDER_SESSION_CATALOG_LIMIT);
@@ -1367,7 +1369,7 @@ impl Launcher {
                 }
                 launcher.command_palette.provider_sessions_pending = false;
                 let result = result.and_then(|rows| {
-                    if !client.same_connection(&launcher.daemon.client())
+                    if !client.same_connection(&launcher.server.daemon.client())
                         || client.is_disconnected()
                     {
                         return Err(std::io::Error::other(
@@ -1410,6 +1412,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if let Some(session_id) = self
+            .server
             .state
             .sessions
             .iter()
@@ -1430,14 +1433,20 @@ impl Launcher {
         }
 
         let project_id = project.id;
-        if !self.state.projects.iter().any(|p| p.id == project_id) {
-            self.state.projects.push(project);
+        if !self
+            .server
+            .state
+            .projects
+            .iter()
+            .any(|p| p.id == project_id)
+        {
+            self.server.state.projects.push(project);
         }
         let provider = summary.provider();
         let runtime_mode = self
             .selected_session()
             .map(|session| session.runtime_mode)
-            .unwrap_or(self.state.last_runtime_mode);
+            .unwrap_or(self.server.state.last_runtime_mode);
         let now = unix_time();
         let created_at = if summary.created_at == 0 {
             now
@@ -1456,7 +1465,7 @@ impl Launcher {
         session.messages = history.messages;
         session.turns = history.turns;
         let session_id = session.id;
-        self.state.push_session(session);
+        self.server.state.push_session(session);
 
         self.close_command_palette(window, cx);
         self.active_page = None;
@@ -1475,6 +1484,7 @@ impl Launcher {
             return;
         }
         if let Some(session_id) = self
+            .server
             .state
             .sessions
             .iter()
@@ -1494,11 +1504,10 @@ impl Launcher {
             return;
         }
 
-        let Some(client) = self
-            .command_palette
-            .provider_source
-            .clone()
-            .filter(|c| c.same_connection(&self.daemon.client()) && !c.is_disconnected())
+        let Some(client) =
+            self.command_palette.provider_source.clone().filter(|c| {
+                c.same_connection(&self.server.daemon.client()) && !c.is_disconnected()
+            })
         else {
             self.open_command_palette_resume_view(Some(summary.provider()), cx);
             return;
@@ -1540,7 +1549,7 @@ impl Launcher {
                 }
                 match result {
                     Ok((project, history))
-                        if client.same_connection(&launcher.daemon.client())
+                        if client.same_connection(&launcher.server.daemon.client())
                             && !client.is_disconnected() =>
                     {
                         Some((summary, history, project))
@@ -1568,7 +1577,7 @@ impl Launcher {
                         && launcher.command_palette.view == CommandPaletteView::Resume
                         && launcher.command_palette.provider_session_generation == generation
                     {
-                        if client.same_connection(&launcher.daemon.client())
+                        if client.same_connection(&launcher.server.daemon.client())
                             && !client.is_disconnected()
                         {
                             launcher.import_provider_session(summary, history, project, window, cx);

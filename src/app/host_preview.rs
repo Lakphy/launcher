@@ -3,15 +3,24 @@ use super::*;
 impl Launcher {
     /// Intercept loopback navigation before either a webview or the system
     /// browser gets a chance to resolve it on the viewing device.
-    pub(super) fn open_host_preview(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn open_host_preview(
+        &mut self,
+        source: &server::Connection,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Ok(url) = url::Url::parse(target) else {
             return false;
         };
         if !crate::md::host::is_host_preview(&url) {
             return false;
         }
-        let client = self.daemon.client();
-        let origin = client.clone();
+        if !self.server.accepts(source) {
+            // A stale loopback URL must never fall through to the local OS.
+            return true;
+        }
+        let client = source.client.clone();
+        let origin = source.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -48,7 +57,7 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !origin.same_connection(&this.daemon.client()) || origin.is_disconnected() {
+                if !this.server.accepts(&origin) {
                     return;
                 }
                 match result {

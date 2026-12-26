@@ -99,10 +99,12 @@ impl Launcher {
     pub(super) fn selected_composer_draft_key(
         &self,
     ) -> Option<crate::persistence::ComposerDraftKey> {
-        self.state
+        self.server
+            .state
             .selected_session
             .and_then(|selected| {
-                self.state
+                self.server
+                    .state
                     .sessions
                     .iter()
                     .find(|session| session.id == selected)
@@ -115,13 +117,13 @@ impl Launcher {
     }
 
     pub(super) fn cancel_removed_paths(&mut self, cx: &mut Context<Self>) {
-        if self.path_uploads.is_empty() {
+        if self.server.path_uploads.is_empty() {
             return;
         }
         let current = self.current_composer_draft(cx);
         let key = self.selected_composer_draft_key();
         let mut removed = Vec::new();
-        self.path_uploads.retain(|id, cancelled| {
+        self.server.path_uploads.retain(|id, cancelled| {
             let present = |draft: &ComposerDraft| {
                 draft
                     .attachments
@@ -130,11 +132,13 @@ impl Launcher {
             };
             let keep = present(&current)
                 || self
+                    .server
                     .composer_drafts
                     .sessions
                     .iter()
                     .any(|(k, d)| Some(ComposerDraftKey::Session(*k)) != key && present(d))
                 || self
+                    .server
                     .composer_drafts
                     .new_sessions
                     .iter()
@@ -175,26 +179,28 @@ impl Launcher {
         }
         let selected = self.selected_composer_draft_key();
         let key = self
+            .server
             .composer_drafts
             .sessions
             .keys()
             .copied()
             .map(ComposerDraftKey::Session)
             .chain(
-                self.composer_drafts
+                self.server
+                    .composer_drafts
                     .new_sessions
                     .keys()
                     .copied()
                     .map(ComposerDraftKey::NewSession),
             )
             .find(|key| {
-                Some(*key) != selected && self.composer_drafts.get(*key).is_some_and(present)
+                Some(*key) != selected && self.server.composer_drafts.get(*key).is_some_and(present)
             });
         if let Some(key) = key
-            && let Some(mut draft) = self.composer_drafts.get(key).cloned()
+            && let Some(mut draft) = self.server.composer_drafts.get(key).cloned()
             && finish_draft_path(&mut draft, id, item)
         {
-            self.composer_drafts.set(key, draft);
+            self.server.composer_drafts.set(key, draft);
             self.schedule_composer_draft_save(cx);
         }
     }
@@ -206,7 +212,7 @@ impl Launcher {
             return false;
         };
         let draft = self.current_composer_draft(cx);
-        self.composer_drafts.set(key, draft)
+        self.server.composer_drafts.set(key, draft)
     }
 
     pub(super) fn capture_and_save_current_composer_draft(&mut self, cx: &mut Context<Self>) {
@@ -229,7 +235,11 @@ impl Launcher {
         let Some(destination) = self.selected_composer_draft_key() else {
             return;
         };
-        if self.composer_drafts.move_to_empty(source, destination) {
+        if self
+            .server
+            .composer_drafts
+            .move_to_empty(source, destination)
+        {
             self.restore_selected_composer_draft(cx);
             self.schedule_composer_draft_save(cx);
         }
@@ -252,7 +262,7 @@ impl Launcher {
         let Some(key) = self.selected_composer_draft_key() else {
             return;
         };
-        if self.composer_drafts.remove(key) {
+        if self.server.composer_drafts.remove(key) {
             self.schedule_composer_draft_save(cx);
         }
     }
@@ -262,7 +272,7 @@ impl Launcher {
         key: crate::persistence::ComposerDraftKey,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_drafts.remove(key) {
+        if self.server.composer_drafts.remove(key) {
             self.schedule_composer_draft_save(cx);
         }
     }
@@ -273,7 +283,7 @@ impl Launcher {
     pub(super) fn restore_selected_composer_draft(&mut self, cx: &mut Context<Self>) {
         let draft = self
             .selected_composer_draft_key()
-            .and_then(|key| self.composer_drafts.get(key))
+            .and_then(|key| self.server.composer_drafts.get(key))
             .cloned()
             .unwrap_or_default();
         self.composer
@@ -289,13 +299,20 @@ impl Launcher {
         submission: ComposerSubmission,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) else {
+        let Some(session) = self
+            .server
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+        else {
             return;
         };
         // Unwinding a first turn changes its key back to the project draft.
         let key = ComposerDraftKey::for_session(session);
         let editing = self.selected_composer_draft_key() == Some(key);
         let editor = self
+            .server
             .state
             .selected_session
             .filter(|_| editing)
@@ -309,7 +326,7 @@ impl Launcher {
                 .collect(),
         };
         restore_paused_draft(
-            &mut self.composer_drafts,
+            &mut self.server.composer_drafts,
             session_id,
             key,
             submitted,
@@ -325,32 +342,25 @@ impl Launcher {
     /// the background executor. Generation checks also make detached timers
     /// and out-of-order writes harmless.
     pub(super) fn schedule_composer_draft_save(&mut self, cx: &mut Context<Self>) {
-        self.composer_draft_save_generation = self.composer_draft_save_generation.saturating_add(1);
-        let generation = self.composer_draft_save_generation;
+        let generation = self.server.next_draft_generation();
         cx.spawn(async move |launcher, cx| {
             cx.background_executor()
                 .timer(COMPOSER_DRAFT_SAVE_DELAY)
                 .await;
-            let Some((store, drafts)) = launcher
+            let Some(write) = launcher
                 .update(cx, |launcher, cx| {
-                    if launcher.composer_draft_save_generation != generation {
+                    if launcher.server.composer_draft_save_generation != generation {
                         return None;
                     }
                     launcher.capture_current_composer_draft(cx);
-                    Some((
-                        launcher.composer_draft_store.clone(),
-                        launcher.composer_drafts.clone(),
-                    ))
+                    Some(launcher.server.draft_write())
                 })
                 .ok()
                 .flatten()
             else {
                 return;
             };
-            let result = cx
-                .background_executor()
-                .spawn(async move { store.save(drafts, generation) })
-                .await;
+            let result = cx.background_executor().spawn(async move { write() }).await;
             if let Err(error) = result {
                 let _ = launcher.update(cx, |launcher, cx| {
                     launcher.show_toast(tr!("errors.save_local_state", error = error));

@@ -124,6 +124,7 @@ impl Wire {
             probe_only: None,
             supports_resync: Some(true),
             expected_instance_id: None,
+            expected_store_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
             supports_daemon_runtime: managed.then_some(true),

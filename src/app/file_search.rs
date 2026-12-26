@@ -26,6 +26,8 @@ pub(super) struct FileSearch {
     /// empty string when the list must not be trusted, e.g. after a session
     /// switch swapped every editor out from under it.
     path: String,
+    /// A close/reopen or reconnect may replace the editor at the same path.
+    editor: Option<gpui::EntityId>,
     query: Entity<TextInput>,
     replace: Entity<TextInput>,
     replace_visible: bool,
@@ -247,6 +249,7 @@ impl Launcher {
         let search = self.file_search.as_ref().filter(|search| search.open)?;
         self.right_panel_file_editors
             .get(&search.path)
+            .filter(|editor| Some(editor.state.entity_id()) == search.editor)
             .map(|editor| editor.state.clone())
     }
 
@@ -283,6 +286,7 @@ impl Launcher {
         self.file_search = Some(FileSearch {
             open: false,
             path: String::new(),
+            editor: None,
             query,
             replace,
             replace_visible: false,
@@ -379,6 +383,7 @@ impl Launcher {
         if let Some(search) = self.file_search.as_mut() {
             search.open = false;
             search.path = String::new();
+            search.editor = None;
             search.matches = Vec::new();
             search.current = None;
         }
@@ -393,11 +398,15 @@ impl Launcher {
     /// from the editor's render path: a cheap string compare per frame, and
     /// one recompute on the frame after the visible file changes.
     pub(super) fn sync_file_search_target(&mut self, relative_path: &str, cx: &mut Context<Self>) {
-        if self
-            .file_search
-            .as_ref()
-            .is_some_and(|search| search.open && search.path != relative_path)
-        {
+        if self.file_search.as_ref().is_some_and(|search| {
+            search.open
+                && (search.path != relative_path
+                    || self
+                        .right_panel_file_editors
+                        .get(relative_path)
+                        .map(|e| e.state.entity_id())
+                        != search.editor)
+        }) {
             self.refresh_file_search(SearchRefresh::Target(relative_path.to_owned()), cx);
         }
     }
@@ -483,6 +492,7 @@ impl Launcher {
             .as_mut()
             .expect("still present: nothing above removes it");
         search.path = path;
+        search.editor = editor.as_ref().map(|editor| editor.entity_id());
         search.matches = matches;
         search.current = current;
         search.limited = limited;
@@ -574,8 +584,12 @@ impl Launcher {
         self.file_search
             .as_ref()
             .filter(|search| search.open)
-            .and_then(|search| self.right_panel_file_editors.get(&search.path))
-            .is_some_and(|editor| editor.version.is_some())
+            .and_then(|search| {
+                self.right_panel_file_editors
+                    .get(&search.path)
+                    .filter(|editor| Some(editor.state.entity_id()) == search.editor)
+            })
+            .is_some_and(|editor| editor.writable(&self.server, self.selected_workspace_path()))
     }
 
     fn file_search_replace_current(&mut self, cx: &mut Context<Self>) {

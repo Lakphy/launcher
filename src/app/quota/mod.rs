@@ -261,7 +261,7 @@ impl Launcher {
     fn load_quota_history_for(&mut self, provider: ProviderKind, cx: &mut Context<Self>) {
         self.quota_page.generation += 1;
         let generation = self.quota_page.generation;
-        let daemon = self.daemon.client();
+        let daemon = self.server.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -305,14 +305,14 @@ impl Launcher {
                         this.quota_page.has_observations.extend(availability);
                         // Mirror the latest persisted snapshot into `plan_usage`
                         // if we have not fetched this provider live yet.
-                        if !this.plan_usage.contains_key(&provider)
+                        if !this.server.plan_usage.contains_key(&provider)
                             && let Some((at, latest)) = samples
                                 .iter()
                                 .rev()
                                 .find_map(|s| s.usage.as_ref().map(|usage| (s.at, usage)))
                         {
-                            this.plan_usage_received_at.insert(provider, at);
-                            this.plan_usage.insert(provider, latest.clone());
+                            this.server.plan_usage_received_at.insert(provider, at);
+                            this.server.plan_usage.insert(provider, latest.clone());
                         }
                         this.quota_page.samples = Some(samples);
                         this.quota_page.error = None;
@@ -444,9 +444,9 @@ impl Launcher {
         }
         self.quota_page.manual_provider = Some(provider);
         self.sync_quota_selection(cx);
-        if !self.plan_usage.contains_key(&provider)
-            && !self.plan_usage_unconfigured.contains(&provider)
-            && !self.plan_usage_pending.contains_key(&provider)
+        if !self.server.plan_usage.contains_key(&provider)
+            && !self.server.plan_usage_unconfigured.contains(&provider)
+            && !self.server.plan_usage_pending.contains_key(&provider)
         {
             self.refresh_plan_usage_for(provider, false, cx);
         }
@@ -460,7 +460,7 @@ impl Launcher {
         let mut started = false;
         if let Some(selected) = self.quota_page.provider
             && self.provider_enabled(selected)
-            && !self.plan_usage_pending.contains_key(&selected)
+            && !self.server.plan_usage_pending.contains_key(&selected)
         {
             self.refresh_plan_usage_for(selected, true, cx);
             started = true;
@@ -469,7 +469,9 @@ impl Launcher {
             if Some(provider) == self.quota_page.provider {
                 continue;
             }
-            if self.provider_enabled(provider) && !self.plan_usage_pending.contains_key(&provider) {
+            if self.provider_enabled(provider)
+                && !self.server.plan_usage_pending.contains_key(&provider)
+            {
                 self.refresh_plan_usage_for(provider, true, cx);
                 started = true;
             }
@@ -481,7 +483,7 @@ impl Launcher {
 
     pub(super) fn quota_failure_status(&self, provider: ProviderKind) -> String {
         let mut status = tr!("quota.failed");
-        if let Some(at) = self.plan_usage_received_at.get(&provider) {
+        if let Some(at) = self.server.plan_usage_received_at.get(&provider) {
             status.push_str(" · ");
             status.push_str(&tr!("quota.last_success", time = local_stamp(*at)));
         }
@@ -489,10 +491,10 @@ impl Launcher {
     }
 
     fn quota_status(&self, provider: ProviderKind) -> Option<String> {
-        if self.plan_usage_error.contains_key(&provider) {
+        if self.server.plan_usage_error.contains_key(&provider) {
             return Some(self.quota_failure_status(provider));
         }
-        if self.plan_usage_unconfigured.contains(&provider) {
+        if self.server.plan_usage_unconfigured.contains(&provider) {
             return Some(match provider {
                 ProviderKind::OpenCode => tr!("quota.no_go"),
                 ProviderKind::Pi => tr!("quota.no_pi"),
@@ -501,7 +503,7 @@ impl Launcher {
                 _ => tr!("quota.no_account"),
             });
         }
-        match self.plan_usage.get(&provider) {
+        match self.server.plan_usage.get(&provider) {
             None => Some(tr!("quota.waiting")),
             Some(plan) if !plan.has_quota() => Some(tr!("quota.no_values")),
             Some(_) => None,
@@ -519,8 +521,8 @@ impl Launcher {
             .provider
             .filter(|p| self.provider_enabled(*p))
         else {
-            let message = if self.provider_detection_checked_at.is_none()
-                && self.provider_detection_remaining > 0
+            let message = if self.server.provider_detection_checked_at.is_none()
+                && self.server.provider_detection_remaining > 0
             {
                 tr!("common.checking")
             } else {
@@ -645,7 +647,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        let selected_pending = self.plan_usage_pending.contains_key(&provider);
+        let selected_pending = self.server.plan_usage_pending.contains_key(&provider);
         let provider_view = matches!(self.active_page, Some(AppPage::Provider(_)));
         // The dashboard refreshes all idle providers, even while the selected
         // provider is in flight. A provider's own page can refresh only itself.
@@ -653,7 +655,7 @@ impl Launcher {
             selected_pending || !self.provider_enabled(provider)
         } else {
             !ProviderKind::ALL.into_iter().any(|agent| {
-                self.provider_enabled(agent) && !self.plan_usage_pending.contains_key(&agent)
+                self.provider_enabled(agent) && !self.server.plan_usage_pending.contains_key(&agent)
             })
         };
         let refresh_glyph: AnyElement = if selected_pending {
@@ -685,7 +687,8 @@ impl Launcher {
         .when(!refresh_disabled, |el| {
             el.on_activation(cx, move |s, _, cx| {
                 if matches!(s.active_page, Some(AppPage::Provider(_))) {
-                    if s.provider_enabled(provider) && !s.plan_usage_pending.contains_key(&provider)
+                    if s.provider_enabled(provider)
+                        && !s.server.plan_usage_pending.contains_key(&provider)
                     {
                         s.refresh_plan_usage_for(provider, true, cx);
                         cx.notify();
@@ -730,6 +733,7 @@ impl Launcher {
             },
         );
         let plan_label = self
+            .server
             .plan_usage
             .get(&provider)
             .and_then(|p| p.plan_label.as_ref());
@@ -825,7 +829,10 @@ impl Launcher {
             page = page.child(status);
         }
         for (id, error) in [
-            ("quota-plan-error", self.plan_usage_error.get(&provider)),
+            (
+                "quota-plan-error",
+                self.server.plan_usage_error.get(&provider),
+            ),
             ("quota-history-error", self.quota_page.error.as_ref()),
         ] {
             if let Some(error) = error {

@@ -69,6 +69,10 @@ pub struct DaemonInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub instance_id: Option<Uuid>,
+    /// Identity of the task database, independent of the managed instance and worker epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub store_id: Option<Uuid>,
     pub protocol_version: u32,
     pub daemon_version: String,
     pub release_version: Option<String>,
@@ -92,6 +96,10 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         expected_instance_id: Option<Uuid>,
+        /// The previously authenticated task database, if pinned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_store_id: Option<Uuid>,
         client_id: Uuid,
         #[serde(default)]
         resume_from: Vec<ReplayCursor>,
@@ -789,6 +797,9 @@ pub enum ServerMessage {
         instance_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        store_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         release_version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1165,6 +1176,7 @@ mod tests {
             probe_only: None,
             supports_resync: None,
             expected_instance_id: None,
+            expected_store_id: Some(Uuid::from_u128(4)),
             supports_chunks: None,
             supports_provider_receipts: None,
             supports_daemon_runtime: None,
@@ -1180,6 +1192,7 @@ mod tests {
 
         assert_eq!(json["type"], "hello");
         assert_eq!(json["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(json["expectedStoreId"], Uuid::from_u128(4).to_string());
         assert!(json.get("probeOnly").is_none());
         assert!(json.get("supportsProviderReceipts").is_none());
         assert_eq!(json["resumeFrom"][0]["sessionId"], session_id.to_string());
@@ -1204,6 +1217,7 @@ mod tests {
                 probe_only: None,
                 supports_resync: None,
                 expected_instance_id: None,
+                expected_store_id: None,
                 supports_chunks: None,
                 supports_provider_receipts: None,
                 supports_daemon_runtime: None,
@@ -1220,6 +1234,7 @@ mod tests {
         let new = serde_json::json!({
             "type": "hello", "protocolVersion": 9, "daemonVersion": "1.2.3",
             "releaseVersion": "1.2.3", "buildId": "example", "epoch": Uuid::nil(),
+            "storeId": Uuid::from_u128(4),
             "installationKind": "futureDistribution", "capabilities": ["aFutureCapability"],
             "futureField": 1,
         });
@@ -1227,9 +1242,10 @@ mod tests {
         assert!(matches!(
             message,
             ServerMessage::Hello {
+                store_id: Some(id),
                 installation_kind: Some(InstallationKind::Unknown),
                 release_version: Some(version), ..
-            } if version == "1.2.3"
+            } if version == "1.2.3" && id == Uuid::from_u128(4)
         ));
     }
 
