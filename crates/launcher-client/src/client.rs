@@ -314,6 +314,7 @@ struct ClientInner {
     quota_subscribers: Mutex<Vec<Sender<ProviderKind>>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
     disconnected: AtomicBool,
+    disconnect_wakers: Mutex<Vec<std::thread::Thread>>,
     // The low bit records access. A revocation also retires outstanding
     // authorization replies which may have been delayed on a worker.
     computer_access: AtomicUsize,
@@ -392,10 +393,13 @@ impl ConnectionPins {
         if self.instance_id.is_some_and(|expected| {
             info.installation_kind != Some(launcher_protocol::InstallationKind::Managed)
                 || info.instance_id.is_some_and(|actual| actual != expected)
-        }) || (self.store_id.is_some() && info.store_id != self.store_id)
+        }) {
+            return Err(ProbeError::InstanceMismatch);
+        }
+        if (self.store_id.is_some() && info.store_id != self.store_id)
             || (self.epoch.is_some() && info.epoch != self.epoch)
         {
-            return Err(ProbeError::InstanceMismatch);
+            return Err(ProbeError::StoreMismatch);
         }
         Ok(())
     }
@@ -413,6 +417,7 @@ pub enum ProbeError {
     InvalidResponse,
     NotManaged,
     InstanceMismatch,
+    StoreMismatch,
 }
 
 impl std::fmt::Display for ProbeError {
@@ -425,6 +430,7 @@ impl std::fmt::Display for ProbeError {
             Self::Connection => "could not establish a connection to launcher-daemon",
             Self::NotManaged => "management endpoint unavailable",
             Self::InstanceMismatch => "remote instance identity has changed",
+            Self::StoreMismatch => "remote store identity has changed",
             Self::InvalidResponse => "launcher-daemon sent an invalid handshake response",
         })
     }
@@ -739,6 +745,7 @@ impl DaemonClient {
             quota_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
             disconnected: AtomicBool::new(connection.is_none()),
+            disconnect_wakers: Mutex::new(Vec::new()),
             computer_access: AtomicUsize::new(0),
             awaiting_snapshot: Mutex::new(resync.clone()),
             resync: Mutex::new(resync),
@@ -997,6 +1004,22 @@ impl DaemonClient {
 
     pub fn is_disconnected(&self) -> bool {
         self.inner.disconnected.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wake_on_disconnect(&self, thread: std::thread::Thread) {
+        if self.is_disconnected() {
+            thread.unpark();
+            return;
+        }
+        let mut wakers = self.inner.disconnect_wakers.lock();
+        if self.is_disconnected() {
+            drop(wakers);
+            thread.unpark();
+            return;
+        }
+        if !wakers.iter().any(|existing| existing.id() == thread.id()) {
+            wakers.push(thread);
+        }
     }
 
     pub fn unsubscribe(&self, session_id: Uuid, runtime_id: Uuid) {
@@ -1426,6 +1449,9 @@ fn daemon_info(reply: ServerMessage) -> Result<DaemonInfo, ProbeError> {
         ServerMessage::Rejected { message } if message == "instance mismatch" => {
             Err(ProbeError::InstanceMismatch)
         }
+        ServerMessage::Rejected { message } if message == "store mismatch" => {
+            Err(ProbeError::StoreMismatch)
+        }
         ServerMessage::Rejected { .. } => Err(ProbeError::Authentication),
         _ => Err(ProbeError::InvalidResponse),
     }
@@ -1612,6 +1638,7 @@ pub(super) fn describe_connection_failure(event: &mut Diagnostic, error: &anyhow
             ProbeError::InvalidResponse => "invalid_response",
             ProbeError::NotManaged => "not_managed",
             ProbeError::InstanceMismatch => "instance_mismatch",
+            ProbeError::StoreMismatch => "store_mismatch",
         });
     } else {
         event.classify_error_only(error.root_cause());
@@ -1895,6 +1922,9 @@ fn run_client(
     drop(connection);
 
     inner.disconnected.store(true, Ordering::Release);
+    for thread in std::mem::take(&mut *inner.disconnect_wakers.lock()) {
+        thread.unpark();
+    }
     let pending = std::mem::take(&mut *inner.pending.lock());
     closed.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     closed.count = Some(pending.len());
@@ -2556,7 +2586,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert_eq!(error.downcast_ref(), Some(&ProbeError::InstanceMismatch));
+        assert_eq!(error.downcast_ref(), Some(&ProbeError::StoreMismatch));
         server.join().unwrap();
     }
 

@@ -30,11 +30,17 @@ fn instance(name: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn selected() -> Result<Option<String>> {
+enum SelectedInstance {
+    None,
+    Single(String),
+    Multiple,
+}
+
+fn selected() -> Result<SelectedInstance> {
     let mut found = None;
     let dir = base()?;
     if !dir.try_exists()? {
-        return Ok(None);
+        return Ok(SelectedInstance::None);
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -49,13 +55,12 @@ fn selected() -> Result<Option<String>> {
         if !kind.is_dir() {
             continue;
         }
-        ensure!(
-            found.is_none(),
-            "multiple instances, specify --instance NAME"
-        );
+        if found.is_some() {
+            return Ok(SelectedInstance::Multiple);
+        }
         found = Some(name);
     }
-    Ok(found)
+    Ok(found.map_or(SelectedInstance::None, SelectedInstance::Single))
 }
 
 fn private(path: &Path, data: &[u8]) -> Result<()> {
@@ -286,8 +291,10 @@ pub(super) fn dispatch(raw: &mut Vec<String>, json_output: bool) -> Result<Optio
     let name = match explicit {
         Some(name) => name,
         None if version || remote => match selected()? {
-            Some(name) => name,
-            None => return Ok(None),
+            SelectedInstance::Single(name) => name,
+            // Multiple local instances must not break host-independent
+            // `remote` or `--version` commands when `--instance` is omitted.
+            SelectedInstance::None | SelectedInstance::Multiple => return Ok(None),
         },
         None => bail!("specify --instance NAME"),
     };

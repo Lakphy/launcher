@@ -60,6 +60,7 @@ import {
   fetchPlanUsage,
   selectableProjects,
 } from '@/lib/daemon-api'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import {
   pressEscapeStop,
@@ -1225,12 +1226,13 @@ export function Composer({
       return
     }
     try {
+      const scopeKey = daemonScopeKey(config)
       await runGit(async () => {
         try {
           const snapshot = await checkoutWorkspaceBranch(client, cwd, name, create, branchSnapshot.repository)
-          queryClient.setQueryData(daemonKeys.workspace(config.address, cwd), snapshot)
+          queryClient.setQueryData(daemonKeys.workspace(scopeKey, cwd), snapshot)
         } finally {
-          await invalidateGitQueries(queryClient, config.address, cwd, true, branchSnapshot.repository)
+          await invalidateGitQueries(queryClient, scopeKey, cwd, true, branchSnapshot.repository)
         }
       })
       setBranchPicker((picker) => picker === branchPicker ? null : picker)
@@ -1983,7 +1985,7 @@ function UsageMeter({
   const queryClient = useQueryClient()
   const [forcing, setForcing] = useState(false)
 
-  const usageKey = [...daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider), instanceId]
+  const usageKey = [...daemonKeys.planUsage(daemonScopeKey(config), session.provider), instanceId]
   const planQuery = useQuery<PlanUsage | null>({
     queryKey: usageKey,
     queryFn: () =>

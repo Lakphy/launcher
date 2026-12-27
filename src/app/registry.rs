@@ -152,9 +152,52 @@ pub(super) struct Workbench {
     window: gpui::AnyWindowHandle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DeviceChange {
+    Theme(ThemePreference),
+    Language,
+    UiFontSize(f32),
+    CodeFontSize,
+    RenderMath,
+    Sidebar,
+    Preferences,
+}
+
+const FRAME_PUMP_BUDGET: Duration = Duration::from_millis(6);
+const FRAME_PUMP_WINDOW: Duration = Duration::from_millis(16);
+
+struct PumpBudget {
+    window_start: Instant,
+    spent: Duration,
+}
+
+impl Default for PumpBudget {
+    fn default() -> Self {
+        Self {
+            window_start: Instant::now(),
+            spent: Duration::ZERO,
+        }
+    }
+}
+
+impl PumpBudget {
+    fn deadline(&mut self, now: Instant) -> Instant {
+        if now.saturating_duration_since(self.window_start) >= FRAME_PUMP_WINDOW {
+            self.window_start = now;
+            self.spent = Duration::ZERO;
+        }
+        now + FRAME_PUMP_BUDGET.saturating_sub(self.spent)
+    }
+
+    fn record(&mut self, elapsed: Duration) {
+        self.spent = self.spent.saturating_add(elapsed);
+    }
+}
+
 pub(crate) struct Desktop {
     pub(super) servers: Connections<Workbench>,
     pub(super) exit: quit::ExitState,
+    pump: PumpBudget,
     device: Rc<Device>,
     daemon_hostname: String,
 }
@@ -169,17 +212,23 @@ impl Desktop {
         let mut desktop = Self {
             servers: Connections::default(),
             exit: quit::ExitState::default(),
+            pump: PumpBudget::default(),
             device: Rc::new(Device {
                 preferences: RefCell::new(preferences),
                 store: RefCell::new(store),
             }),
             daemon_hostname: crate::daemon::local_hostname().unwrap_or_else(|| "this-mac".into()),
         };
-        let startup = desktop.connect(target)?.expect("first connection");
+        let startup = desktop.open_server(target)?.expect("first connection");
         Ok((desktop, startup))
     }
 
-    fn connect(&mut self, target: ServerTarget) -> anyhow::Result<Option<DesktopStartup>> {
+    /// Connect and register a server target if not already open; focuses the
+    /// existing workbench when the target's `ServerKey` is already registered.
+    pub(crate) fn open_server(
+        &mut self,
+        target: ServerTarget,
+    ) -> anyhow::Result<Option<DesktopStartup>> {
         let key = target.key();
         let label = match &target {
             ServerTarget::Local => self.daemon_hostname.clone(),
@@ -196,6 +245,49 @@ impl Desktop {
             startup,
             daemon_hostname: self.daemon_hostname.clone(),
         }))
+    }
+
+    /// Fan out a shared device-preference edit to every other open workbench.
+    pub(super) fn broadcast_device_change(
+        origin: ServerKey,
+        change: DeviceChange,
+        cx: &mut App,
+    ) {
+        let Some(desktop) = cx.try_global::<Self>() else {
+            return;
+        };
+        let targets = desktop
+            .servers
+            .iter()
+            .filter(|(key, _)| *key != origin)
+            .map(|(_, view)| (view.window, view.root.clone()))
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return;
+        }
+        cx.defer(move |cx| {
+            for (window, root) in targets {
+                let _ = window.update(cx, |_, window, cx| {
+                    root.update(cx, |this, cx| this.apply_device_change(change, window, cx));
+                });
+            }
+        });
+    }
+
+    /// Shared per-frame driver drain deadline across all connected servers so
+    /// N busy hosts do not multiply UI-thread drain work linearly.
+    pub(super) fn pump_deadline(now: Instant, cx: &mut App) -> Instant {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().pump.deadline(now)
+        } else {
+            now + FRAME_PUMP_BUDGET
+        }
+    }
+
+    pub(super) fn record_pump_work(elapsed: Duration, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().pump.record(elapsed);
+        }
     }
 
     pub(super) fn bind(
@@ -465,5 +557,23 @@ mod tests {
             assert!(registry.connect(key, || anyhow::bail!("offline")).is_err());
         }
         assert!(registry.slots.is_empty());
+    }
+
+    #[test]
+    fn shared_pump_budget_bounds_multi_server_frame_work_and_resets_next_frame() {
+        let start = Instant::now();
+        let mut budget = PumpBudget {
+            window_start: start,
+            spent: Duration::ZERO,
+        };
+        assert_eq!(budget.deadline(start), start + FRAME_PUMP_BUDGET);
+        budget.record(Duration::from_millis(4));
+        let mid = start + Duration::from_millis(4);
+        assert_eq!(budget.deadline(mid), mid + Duration::from_millis(2));
+        budget.record(Duration::from_millis(4));
+        let saturated = start + Duration::from_millis(8);
+        assert_eq!(budget.deadline(saturated), saturated);
+        let next_frame = start + FRAME_PUMP_WINDOW;
+        assert_eq!(budget.deadline(next_frame), next_frame + FRAME_PUMP_BUDGET);
     }
 }

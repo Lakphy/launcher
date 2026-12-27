@@ -1,4 +1,4 @@
-import type { LauncherClient, MessageAttachment } from '@launcher/client'
+import { hostFileOwner, type LauncherClient, type MessageAttachment } from '@launcher/client'
 import { readAttachmentImage } from './attachments'
 
 const MAX_IMAGES = 128
@@ -16,16 +16,24 @@ export function getCachedImageUrl(key: string): string | null | undefined {
 export function attachmentCacheKey(
   scopeKey: string,
   attachment: Pick<MessageAttachment, 'blob_reference' | 'path'>,
+  serverKey?: string,
 ): string {
-  return `${scopeKey}:${attachment.blob_reference ?? ''}:${attachment.path}`
+  const prefix = serverKey ? `${serverKey}:` : ''
+  return `${prefix}${scopeKey}:${attachment.blob_reference ?? ''}:${attachment.path}`
+}
+
+export function activityCacheKey(url: string, serverKey?: string): string {
+  const prefix = serverKey ? `${serverKey}:` : ''
+  return `${prefix}activity:${url}`
 }
 
 export function fetchCachedAttachmentImage(
   client: LauncherClient,
   attachment: MessageAttachment,
   scopeKey: string,
+  serverKey = hostFileOwner(client),
 ): Promise<string | null> {
-  const key = attachmentCacheKey(scopeKey, attachment)
+  const key = attachmentCacheKey(scopeKey, attachment, serverKey)
   const hit = getCachedImageUrl(key)
   if (hit !== undefined) return Promise.resolve(hit)
   const pending = inflight.get(key)
@@ -51,11 +59,12 @@ export function fetchCachedAttachmentImage(
 export function fetchCachedActivityImage(
   client: LauncherClient,
   url: string,
+  serverKey = hostFileOwner(client),
 ): Promise<string | null> {
   if (!url.startsWith('launcher-blob:') && !url.startsWith('blob://') && !url.startsWith('attachment://')) {
     return Promise.resolve(url)
   }
-  const key = `activity:${url}`
+  const key = activityCacheKey(url, serverKey)
   const hit = getCachedImageUrl(key)
   if (hit !== undefined) return Promise.resolve(hit)
   const pending = inflight.get(key)
@@ -97,7 +106,17 @@ function putCache(key: string, value: string | null) {
   cache.set(key, value)
 }
 
-export function clearImageCache() {
-  cache.clear()
-  inflight.clear()
+export function clearImageCache(serverKey?: string) {
+  if (!serverKey) {
+    cache.clear()
+    inflight.clear()
+    return
+  }
+  const prefix = `${serverKey}:`
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) cache.delete(key)
+  }
+  for (const key of inflight.keys()) {
+    if (key.startsWith(prefix)) inflight.delete(key)
+  }
 }

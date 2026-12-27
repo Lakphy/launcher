@@ -4,6 +4,14 @@ export interface ConnectionConfig {
   address: string
   token: string
   remember: boolean
+  serverKey?: string
+}
+
+/** Stable cache/routing scope for a Web connection (falls back to address for legacy mocks). */
+export function daemonScopeKey(
+  config?: Pick<ConnectionConfig, 'address' | 'serverKey'> | null,
+): string {
+  return config?.serverKey ?? config?.address ?? 'disconnected'
 }
 
 // Origin-scoped so other services on the same host but different ports cannot read it.
@@ -72,6 +80,7 @@ export function validateConnectionConfig(
     address: normalizeDaemonAddress(value.address, t),
     token,
     remember: value.remember ?? false,
+    ...(value.serverKey ? { serverKey: value.serverKey } : {}),
   }
 }
 
@@ -88,7 +97,14 @@ export function storeConnection(config: ConnectionConfig): void {
   clearStoredConnection()
   const storage = config.remember ? window.localStorage : window.sessionStorage
   const key = config.remember ? PERSISTENT_KEY : SESSION_KEY
-  storage.setItem(key, JSON.stringify({ address: config.address, token: config.token }))
+  storage.setItem(
+    key,
+    JSON.stringify({
+      address: config.address,
+      token: config.token,
+      ...(config.serverKey ? { serverKey: config.serverKey } : {}),
+    }),
+  )
 }
 
 export function clearStoredConnection(): void {
@@ -109,6 +125,9 @@ function parseStoredConnection(
       address: value.address,
       token: value.token,
       remember,
+      ...(typeof value.serverKey === 'string' && value.serverKey.trim()
+        ? { serverKey: value.serverKey }
+        : {}),
     })
   } catch {
     return null

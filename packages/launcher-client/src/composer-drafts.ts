@@ -1,5 +1,6 @@
 import { withoutPendingPaths, type PathDocument } from './path-tags'
 import { LauncherRpcError, type LauncherClient } from './client'
+import { hostFileOwner } from './host-files'
 import type { ComposerDraft, ComposerDrafts, ComposerDraftTarget } from './generated'
 
 /** Capture the author's baseline on first edit. A cache refetch from another
@@ -8,14 +9,17 @@ export class ComposerDraftWriter {
   private baseline: ComposerDraft
   private uncertain?: { writeId?: string, attempted: ComposerDraft }
   private recovery?: string
+  private boundOwner?: string
   failed = false
 
   constructor(
     readonly target: ComposerDraftTarget,
     observed?: ComposerDrafts,
     private readonly newId: () => string = () => crypto.randomUUID(),
+    owner?: string,
   ) {
     this.baseline = this.readDraft(observed)
+    this.boundOwner = owner
   }
 
   private readDraft(drafts?: ComposerDrafts) {
@@ -29,6 +33,12 @@ export class ComposerDraftWriter {
   }
 
   async save(client: LauncherClient, input: ComposerDraft | null) {
+    const owner = hostFileOwner(client)
+    if (this.boundOwner && this.boundOwner !== owner) {
+      this.failed = true
+      throw new Error('Draft writer belongs to a different host')
+    }
+    this.boundOwner ??= owner
     const next = withoutPendingPaths(normalizeDraft(input))
     if (!this.uncertain && draftsEqual(this.baseline, next)) {
       this.failed = false

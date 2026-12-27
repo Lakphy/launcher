@@ -56,12 +56,12 @@ export function browserComposerPreferenceStorage(): StorageLike | null {
 
 export function readComposerPreferences(
   storage: StorageLike | null,
-  daemonAddress: string,
+  serverKey: string,
 ): ComposerPreferences {
   if (!storage) return { ...DEFAULT_PREFERENCES }
   try {
     const entries = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
-    return parsePreferences(entries[daemonAddress])
+    return parsePreferences(entries[serverKey])
   } catch {
     return { ...DEFAULT_PREFERENCES }
   }
@@ -69,7 +69,7 @@ export function readComposerPreferences(
 
 export function writeComposerPreferences(
   storage: StorageLike | null,
-  daemonAddress: string,
+  serverKey: string,
   preferences: ComposerPreferences,
 ): void {
   if (!storage) return
@@ -80,11 +80,26 @@ export function writeComposerPreferences(
   } catch {
     // Replace malformed disposable app state with the current preference.
   }
-  entries[daemonAddress] = preferences
+  entries[serverKey] = preferences
   try {
     storage.setItem(STORAGE_KEY, JSON.stringify(entries))
   } catch {
     // Composer choices still work when browser storage is unavailable.
+  }
+}
+
+export function clearComposerPreferences(
+  storage: StorageLike | null,
+  serverKey: string,
+): void {
+  if (!storage) return
+  try {
+    const parsed = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}')
+    if (!isRecord(parsed) || !(serverKey in parsed)) return
+    delete parsed[serverKey]
+    storage.setItem(STORAGE_KEY, JSON.stringify(parsed))
+  } catch {
+    // Ignore disposable storage failures.
   }
 }
 

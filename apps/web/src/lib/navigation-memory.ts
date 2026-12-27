@@ -62,12 +62,12 @@ export function browserNavigationStorage(): NavigationStorage | null {
 
 export function readRememberedNavigation(
   storage: NavigationStorage | null,
-  daemonAddress: string,
+  serverKey: string,
 ): RememberedNavigation | null {
   if (!storage) return null
   try {
     const entries = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
-    return parseNavigation(entries[daemonAddress])
+    return parseNavigation(entries[serverKey])
   } catch {
     return null
   }
@@ -75,7 +75,7 @@ export function readRememberedNavigation(
 
 export function writeRememberedNavigation(
   storage: NavigationStorage | null,
-  daemonAddress: string,
+  serverKey: string,
   navigation: RememberedNavigation,
 ) {
   if (!storage) return
@@ -86,11 +86,27 @@ export function writeRememberedNavigation(
   } catch {
     // Replace malformed navigation state with the current destination.
   }
-  entries[daemonAddress] = navigation
+  entries[serverKey] = navigation
   try {
     storage.setItem(STORAGE_KEY, JSON.stringify(entries))
   } catch {
     // Navigation still works when browser storage is unavailable.
+  }
+}
+
+export function clearRememberedNavigation(
+  storage: NavigationStorage | null,
+  serverKey: string,
+) {
+  if (!storage) return
+  try {
+    const parsed = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}')
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && serverKey in parsed) {
+      delete (parsed as Record<string, unknown>)[serverKey]
+      storage.setItem(STORAGE_KEY, JSON.stringify(parsed))
+    }
+  } catch {
+    // Ignore disposable navigation cleanup errors.
   }
 }
 

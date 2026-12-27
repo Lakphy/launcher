@@ -128,6 +128,7 @@ impl ComposerDraftStore {
     }
 
     pub fn load(&self) -> io::Result<ComposerDrafts> {
+        let started_requested = self.save_state.lock().requested;
         match self
             .daemon
             .client()
@@ -135,7 +136,14 @@ impl ComposerDraftStore {
             .map_err(to_io_error)?
         {
             ResponsePayload::ComposerDrafts { mut drafts } => {
-                self.save_state.lock().snapshot = Arc::new(drafts.clone());
+                let mut state = self.save_state.lock();
+                if !state.writing
+                    && state.requested == started_requested
+                    && state.unconfirmed.is_empty()
+                {
+                    state.snapshot = Arc::new(drafts.clone());
+                }
+                drop(state);
                 drafts.strip_pending_paths();
                 Ok(drafts)
             }
@@ -701,11 +709,50 @@ pub(crate) fn service_binding(
     address: &str,
     observed: Option<Uuid>,
 ) -> Result<Option<Uuid>, crate::ProbeError> {
-    static ACCESS: Mutex<()> = Mutex::new(());
     let url = crate::client::probe_url(address)?;
-    let path = default_app_settings_path().with_file_name("remote-instances.json");
-    let _guard = ACCESS.lock();
+    let path = default_service_bindings_path();
     service_binding_at(&path, url.as_str(), observed)
+}
+
+pub(crate) fn default_service_bindings_path() -> PathBuf {
+    default_app_settings_path().with_file_name("remote-instances.json")
+}
+
+pub(crate) fn clear_service_binding_at(path: &Path, address: &str) -> Result<(), crate::ProbeError> {
+    let url = crate::client::probe_url(address)?;
+    let _lock = lock_bindings_file(path)?;
+    let mut bindings = read_bindings(path)?;
+    if bindings.remove(url.as_str()).is_some() {
+        write_json_atomically(path, &bindings).map_err(|_| crate::ProbeError::InvalidResponse)?;
+    }
+    Ok(())
+}
+
+fn lock_bindings_file(path: &Path) -> Result<fs::File, crate::ProbeError> {
+    use crate::ProbeError;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| ProbeError::InvalidResponse)?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path.with_extension("lock"))
+        .map_err(|_| ProbeError::InvalidResponse)?;
+    file.lock().map_err(|_| ProbeError::InvalidResponse)?;
+    Ok(file)
+}
+
+fn read_bindings(path: &Path) -> Result<BTreeMap<String, Uuid>, crate::ProbeError> {
+    use crate::ProbeError;
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ProbeError::InvalidResponse),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err(ProbeError::InvalidResponse),
+    }
 }
 
 fn service_binding_at(
@@ -714,11 +761,8 @@ fn service_binding_at(
     observed: Option<Uuid>,
 ) -> Result<Option<Uuid>, crate::ProbeError> {
     use crate::ProbeError;
-    let mut bindings: BTreeMap<String, Uuid> = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ProbeError::InvalidResponse)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(_) => return Err(ProbeError::InvalidResponse),
-    };
+    let _lock = lock_bindings_file(path)?;
+    let mut bindings = read_bindings(path)?;
     match (bindings.get(address).copied(), observed) {
         (Some(saved), Some(id)) if saved != id => Err(ProbeError::InstanceMismatch),
         (None, Some(id)) => {
@@ -954,9 +998,13 @@ fn write_json_if_current(
         fs::create_dir_all(parent)?;
     }
     let data = serde_json::to_vec_pretty(value).map_err(to_io_error)?;
-    let temporary = path.with_extension("json.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state.json");
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(&temporary)?;

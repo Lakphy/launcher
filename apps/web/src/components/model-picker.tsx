@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@ui-sdk/react/toast'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Virtuoso } from 'react-virtuoso'
+import { daemonScopeKey } from '@/lib/connection'
 import {
   daemonKeys,
   refreshProviderModels,
@@ -312,13 +313,14 @@ export function ModelPicker({
     try {
       const binaryOverride = settings?.provider_binary_overrides?.[activeProvider] ?? null
       const fresh = await refreshProviderModels(client, activeProvider, binaryOverride)
+      const scopeKey = daemonScopeKey(config)
       queryClient.setQueryData(
-        daemonKeys.provider(config.address, activeProvider, binaryOverride),
+        daemonKeys.provider(scopeKey, activeProvider, binaryOverride),
         fresh,
       )
       writeProviderProbeCache(
         browserProviderProbeStorage(),
-        config.address,
+        scopeKey,
         activeProvider,
         binaryOverride,
         fresh,

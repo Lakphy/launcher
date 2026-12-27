@@ -49,6 +49,7 @@ import {
   type TaskState,
   type WorkspaceRepositories,
 } from '@/lib/daemon-api'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import { reviewCommitTarget } from '@/lib/git-review'
 import { useI18n } from '@/lib/i18n'
@@ -360,7 +361,8 @@ export function LauncherApp() {
     pushOnly: boolean
     invocation: AgentInvocation | null
   } | null>(null)
-  const commitDialogOpen = Boolean(commitTarget && commitTarget.address === config?.address)
+  const scopeKey = daemonScopeKey(config)
+  const commitDialogOpen = Boolean(commitTarget && commitTarget.address === scopeKey)
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [usageOpen, setUsageOpen] = useState(false)
   const [findOpen, setFindOpen] = useState(false)
@@ -405,7 +407,7 @@ export function LauncherApp() {
     return map
   }, [detections.data])
 
-  const daemonAddress = config?.address ?? 'local'
+  const daemonAddress = config ? scopeKey : 'local'
   const disabledProviders = useMemo(
     () => settings?.disabled_providers ?? [],
     [settings?.disabled_providers],
@@ -488,7 +490,7 @@ export function LauncherApp() {
     const mark = () => {
       if (pending || document.hidden || !document.hasFocus()) return
       pending = true
-      const key = daemonKeys.settings(config.address)
+      const key = daemonKeys.settings(scopeKey)
       void acknowledgeRead(client, settings, readId).then(saved => {
         if (!saved) return
         if (queryClient.getQueryData(key) === settings) queryClient.setQueryData(key, saved)
@@ -567,11 +569,11 @@ export function LauncherApp() {
 
   useEffect(() => {
     if (!config || !activeSession || isBlankDraft) return
-    writeRememberedNavigation(browserNavigationStorage(), config.address, {
+    writeRememberedNavigation(browserNavigationStorage(), scopeKey, {
       kind: 'session',
       sessionId: activeSession.id,
     })
-  }, [config, activeSession, isBlankDraft])
+  }, [config, scopeKey, activeSession, isBlankDraft])
 
   const isSettingsRoute = router.route.kind === 'settings'
   const settingsPage: SettingsPageId | null =
@@ -643,7 +645,7 @@ export function LauncherApp() {
       if (!client || !config) return
       try {
         const { project, taskState } = await persistProject(client, { path })
-        queryClient.setQueryData<TaskState>(daemonKeys.taskState(config.address), taskState)
+        queryClient.setQueryData<TaskState>(daemonKeys.taskState(scopeKey), taskState)
         const fresh = buildFreshDraftSession(project.id)
         setDraftSession(fresh)
         router.navigate({ kind: 'chat', sessionId: fresh.id })
@@ -1044,7 +1046,7 @@ export function LauncherApp() {
           const persisted = withoutPendingPaths(draft)
           const result = await writer.save(client, persisted)
           if (result === 'conflict') toast.error(t('errors.draft_conflict'))
-          const cacheKey = daemonKeys.composerDrafts(config.address)
+          const cacheKey = daemonKeys.composerDrafts(scopeKey)
           if (result === 'saved') await publishSavedDraft(queryClient, cacheKey, target, persisted)
           // A projected ACK represents saved text, not completion of the
           // in-memory transfers. Their IDs must survive until resolution.
@@ -1085,12 +1087,12 @@ export function LauncherApp() {
       if (!activeDraftTarget) return
       const draft = { text, attachments }
       if (!edit) return updateDraft(activeDraftTarget, draft)
-      const cacheKey = daemonKeys.composerDrafts(config?.address ?? 'disconnected')
+      const cacheKey = daemonKeys.composerDrafts(scopeKey)
       const cached = queryClient.getQueryData<ComposerDrafts>(cacheKey) ?? {}
       const merged = mergeDeferredDraft(latestDrafts.current, cached, activeDraftTarget, draft, edit)
       updateDraft(activeDraftTarget, merged, cached)
     },
-    [activeDraftTarget, updateDraft, config?.address, queryClient],
+    [activeDraftTarget, updateDraft, scopeKey, queryClient],
   )
 
   const activeInvocation = useMemo<AgentInvocation | null>(() => {
@@ -1114,7 +1116,7 @@ export function LauncherApp() {
     // loading, gone, or no longer a valid target of the active review.
     if (tab?.kind === 'diff') {
       const overview = queryClient.getQueryData<WorkspaceRepositories | null>(
-        daemonKeys.workspaceRepositories(config.address, activeCwd),
+        daemonKeys.workspaceRepositories(scopeKey, activeCwd),
       )
       const selected = tab.workspace === activeCwd ? tab.repository : undefined
       const target = reviewCommitTarget(
@@ -1129,7 +1131,7 @@ export function LauncherApp() {
       return
     }
     setCommitTarget({
-      address: config.address,
+      address: scopeKey,
       cwd: activeCwd,
       repository: repository ?? null,
       checkoutRoot: branchSnapshot?.repository ?? null,
@@ -1226,7 +1228,7 @@ export function LauncherApp() {
               const prevProjects = projects
               void removeSession(client, id)
                 .then((nextState) => {
-                  queryClient.setQueryData(daemonKeys.taskState(config.address), nextState)
+                  queryClient.setQueryData(daemonKeys.taskState(scopeKey), nextState)
                   stripSessionFromHistory(id)
                   setRightPanelBySession((prev) => {
                     if (!(id in prev)) return prev
@@ -1270,7 +1272,7 @@ export function LauncherApp() {
             }}
             onRefreshProviders={() =>
               void queryClient.invalidateQueries({
-                queryKey: daemonKeys.providers(config?.address ?? 'disconnected'),
+                queryKey: daemonKeys.providers(scopeKey),
               })
             }
           />
@@ -1655,7 +1657,7 @@ export function LauncherApp() {
               }}
             >
               <RightPanel
-                key={config?.address}
+                key={scopeKey}
                 width={clampedWidths.rightPanel || rightPanelWidth}
                 cwd={panelCwd}
                 active={visible}

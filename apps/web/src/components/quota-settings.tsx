@@ -31,6 +31,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useProviderProbes } from '@/hooks/use-daemon-data'
 import { useAppearance } from '@/lib/appearance'
 import { daemonKeys, fetchPlanUsage, loadQuotaHistory } from '@/lib/daemon-api'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
 import { QUOTA_SERIES_DARK, QUOTA_SERIES_LIGHT } from '@/styles/themes'
@@ -1009,9 +1010,10 @@ export function QuotaSettings({
   const bootstrapProvider = !initialProvider ? (enabledProviders[0] ?? null) : null
   const instance = (provider: ProviderKind | null) =>
     provider ? catalog.data[provider]?.instance_id ?? null : null
+  const scopeKey = daemonScopeKey(config)
   const bootstrapHistoryQuery = useQuery({
     queryKey: [...daemonKeys.quotaHistory(
-      config?.address ?? 'disconnected',
+      scopeKey,
       bootstrapProvider ?? 'claude',
     ), instance(bootstrapProvider)],
     queryFn: () => loadQuotaHistory(client!, bootstrapProvider!),
@@ -1053,7 +1055,7 @@ export function QuotaSettings({
 
   const historyQuery = useQuery({
     queryKey: [...daemonKeys.quotaHistory(
-      config?.address ?? 'disconnected',
+      scopeKey,
       effectiveProvider ?? 'claude',
     ), instance(effectiveProvider)],
     queryFn: () => loadQuotaHistory(client!, effectiveProvider!),
@@ -1095,7 +1097,7 @@ export function QuotaSettings({
 
   const liveQuery = useQuery({
     queryKey: [...daemonKeys.planUsage(
-      config?.address ?? 'disconnected',
+      scopeKey,
       effectiveProvider ?? 'claude',
     ), instance(effectiveProvider)],
     queryFn: () => fetchPlanUsage(client!, effectiveProvider!, settings!, activeVersion, false),
@@ -1111,7 +1113,7 @@ export function QuotaSettings({
 
   const refreshError =
     refreshErrorState &&
-    refreshErrorState.address === (config?.address ?? null) &&
+    refreshErrorState.address === (config ? scopeKey : null) &&
     refreshErrorState.provider === effectiveProvider
       ? refreshErrorState.message
       : null
@@ -1180,7 +1182,7 @@ export function QuotaSettings({
         const activeResult = results[0]
         if (activeResult?.status === 'rejected') {
           setRefreshErrorState({
-            address: config?.address ?? null,
+            address: config ? scopeKey : null,
             provider: effectiveProvider,
             message:
               activeResult.reason instanceof Error
@@ -1193,22 +1195,22 @@ export function QuotaSettings({
         await Promise.all([
           queryClient.invalidateQueries({
             queryKey: daemonKeys.provider(
-              config.address,
+              scopeKey,
               effectiveProvider,
               settings.provider_binary_overrides?.[effectiveProvider] ?? null,
             ),
           }),
           queryClient.invalidateQueries({
-            queryKey: daemonKeys.quotaHistoryRoot(config.address),
+            queryKey: daemonKeys.quotaHistoryRoot(scopeKey),
           }),
           queryClient.invalidateQueries({
-            queryKey: ['daemon', config.address, 'plan-usage'],
+            queryKey: ['daemon', scopeKey, 'plan-usage'],
           }),
         ])
       }
     } catch (err) {
       setRefreshErrorState({
-        address: config?.address ?? null,
+        address: config ? scopeKey : null,
         provider: effectiveProvider,
         message: err instanceof Error ? err.message : String(err),
       })

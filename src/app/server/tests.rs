@@ -365,7 +365,7 @@ fn two_daemons_isolate_writes_replay_and_replacement() {
     let replacement = DaemonClient::connect(&address, token.clone()).unwrap();
     assert_ne!(replacement.daemon_info().store_id, Some(identity));
     until("A identity refusal", || {
-        a.daemon.connection_error() == Some(ProbeError::InstanceMismatch)
+        a.daemon.connection_error() == Some(ProbeError::StoreMismatch)
     });
     assert!(a.daemon.client().is_disconnected());
     assert!(a.next_catalog().is_none());

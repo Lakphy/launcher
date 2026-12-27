@@ -96,11 +96,13 @@ pub(super) struct ServerContext {
     /// meter's tooltip. Cleared by that provider's next success.
     pub(super) plan_usage_error: HashMap<ProviderKind, String>,
     pub(super) plan_usage_tx: Sender<(
+        Connection,
         ProviderKind,
         Uuid,
         Result<Option<crate::usage::PlanUsage>, String>,
     )>,
     pub(super) plan_usage_events: Receiver<(
+        Connection,
         ProviderKind,
         Uuid,
         Result<Option<crate::usage::PlanUsage>, String>,
@@ -140,6 +142,10 @@ pub(super) struct ServerContext {
     pub(super) goal_observed_at: HashMap<Uuid, Instant>,
     /// Cancellable inline path imports, keyed by the stable tag id.
     pub(super) path_uploads: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    /// Per-server concurrency limits so a slow remote cannot starve transfers
+    /// or file previews on another server.
+    pub(super) transfer_slots: Arc<smol::lock::Semaphore>,
+    pub(super) preview_slots: Arc<smol::lock::Semaphore>,
     /// Coalesced edge trigger for provider and background result queues. The
     /// payloads stay in their typed channels; this channel only wakes the UI.
     pub(super) event_wake_tx: smol::channel::Sender<()>,
@@ -385,6 +391,8 @@ impl ServerContext {
                 promptless_runtime_starts: HashSet::new(),
                 goal_observed_at: HashMap::new(),
                 path_uploads: HashMap::new(),
+                transfer_slots: Arc::new(smol::lock::Semaphore::new(4)),
+                preview_slots: Arc::new(smol::lock::Semaphore::new(2)),
                 event_wake_tx,
                 runtimes: HashMap::new(),
                 runtime_attach_pending: HashMap::new(),

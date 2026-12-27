@@ -3,6 +3,7 @@ import { activeUpdate, type DaemonSettings, type Project, type ServiceController
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { FONT_SIZE_OPTIONS, useAppearance, type ThemeChoice } from '@/lib/appearance'
+import { daemonScopeKey } from '@/lib/connection'
 import { bundledWebUI, useDaemon } from '@/lib/daemon-context'
 import { APP_LANGUAGES, languageLabel, useI18n } from '@/lib/i18n'
 import { providerKindFromSettingsPage, type SettingsPageId } from '@/lib/router'
@@ -139,7 +140,7 @@ export function SettingsView({
   if (providerKind) {
     return (
       <ProviderSettingsPage
-        key={JSON.stringify([config?.address, client?.generation, providerKind, activeProjectRoot])}
+        key={JSON.stringify([daemonScopeKey(config), client?.generation, providerKind, activeProjectRoot])}
         provider={providerKind}
         settings={settings}
         projects={projects}

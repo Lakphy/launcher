@@ -1,19 +1,29 @@
 # Launcher 多服务器迁移评估
 
-## 桌面实施进度 · 0.7.3 工作树
+## 桌面与多端解耦实施进度 · 0.7.4 工作树
 
-第 7 节的前四步已接入 Rust 桌面端。应用仍按原方式启动一台内置 daemon，或通过 `LAUNCHER_DAEMON_ADDRESS` 和 `LAUNCHER_DAEMON_TOKEN` 连接一台外部服务。每个工作台从创建到关闭绑定同一个上下文。当前没有新增服务器选择器或跨主机侧栏。
+在保留现有单连接产品交互（未新增服务器选择器、跨主机侧栏或多窗口 UI 入口）的前提下，各层面向未来并连的纯技术解耦预备已完成：
+
+### Rust 协议、客户端库与桌面端
 
 | 边界 | 当前实现 |
 | --- | --- |
-| 配置与凭据 | [ServerKey 和 RemoteProfile](../crates/launcher-client/src/profiles.rs) 区分内置、环境变量和 CLI 命名配置。`server-profiles.json` 独立于偏好，保存本地键、规范地址、显示名和身份记录。修改显示名不会改动 CLI 凭据引用。命名配置换地址会获得新键。 |
-| 重连 | [握手](../crates/launcher-client/src/client.rs)在 v9 增加可选的 `storeId` 与 `expectedStoreId`。复用数据库迁移 0004 已有的 UUID。[监督器](../crates/launcher-client/src/process.rs)核对目标后才发布新连接。命名配置持久保存已验证的绑定，环境变量方式在本次运行中绑定数据库，保留显式重启后选择新库的能力。受管服务仍需核对管理实例。 |
-| 设备偏好 | [Desktop](../src/app/registry.rs) 持有共享偏好和一份 [DeviceStore](../crates/launcher-client/src/persistence/device.rs)，写入、重试和退出保存独立于主机。沿用 `app.json` 和 `state.json` 的迁移与退出恢复。窗口布局仍为现有单窗口格式。 |
-| 主机数据 | [ServerContext](../src/app/server.rs) 独占[同步订阅](../src/app/server/sync.rs)、[目录与恢复](../src/app/server/catalog.rs)、[运行时路由](../src/app/server/runtime.rs)和[写入及回执](../src/app/server/writes.rs)。窗口处理选择、焦点和缓存刷新。衍生任务保留原连接或请求 ID。 |
-| 连接与通知 | [应用注册表](../src/app/registry.rs) 在启动监督器前按 `ServerKey` 去重。系统通知携带服务器键和会话 UUID。旧标签仅在单一目标时兼容。点击后由所属工作台核对当前连接、任务存活状态和最新导航请求。已读回执以该窗口获得焦点为条件。 |
-| Git 和终端 | [Git](../src/app/git_scope.rs) 的分支、仓库列表、侧栏标签和操作锁跟随连接。[终端](../src/terminal/session.rs) 由服务器键、终端 ID 和运行时 ID 标识。[目录查询](../src/app/terminal_page/directory.rs) 拒绝其他服务器或旧连接的结果。 |
-| 文件和预览 | [右栏](../src/app/right_panel.rs) 区分各主机的会话、工作区和编辑器实体。[草稿](../src/app/editor_draft.rs) 重绑需验证同一主机和数据源。普通读写、上传、预览和操作回执核对原连接。 |
-| 退出与升级 | [退出协调](../src/app/quit.rs) 汇总前后台工作台的未确认写入和编辑，确认期间出现新编辑会重新检查。应用级退出并行等待设备偏好与每台主机的任务、草稿、设置写入。只对桌面启动的子进程执行 drain。单台受管服务的维护检查仍限定在自身。 |
+| 配置与凭据 | [ServerKey 和 RemoteProfile](../crates/launcher-client/src/profiles.rs) 区分内置、环境变量和 CLI 命名配置；提供 `RemoteProfile::list()`、`observed_pins` / `pins()`、`SavedRemote::list_names()` / `remove()`（含 macOS Keychain 清理）。`server-profiles.json` 独立于偏好保存本地键、规范地址、显示名和身份记录；`remote-instances.json` 使用跨进程文件锁且 `RemoteProfile::forget()` 仅在无其余配置引用同地址时清理绑定。 |
+| 握手与重连 | [握手](../crates/launcher-client/src/client.rs)区分 `ProbeError::InstanceMismatch`（`"instance mismatch"`）与 `ProbeError::StoreMismatch`（`"store mismatch"`，CLI 退出码 `6`），非回环 standalone 连接启用 30s 服务端心跳；[监督器](../crates/launcher-client/src/process.rs)改为基于断连通知的事件驱动重连并支持 `ShutdownGuard` 及时退出、`is_desktop_child()` / `is_managed()` 语义分离和 `update_token()` / `reload_profile_token()`。 |
+| 设备偏好与同步 | [Desktop](../src/app/registry.rs) 持有共享偏好、单写入器 [DeviceStore](../crates/launcher-client/src/persistence/device.rs) 和 `Desktop::broadcast_device_change`（向所有打开工作台同步主题/字体/语言等设备变更），并提供 `Desktop::open_server` 与跨 server 共享帧预算 `PumpBudget`（每 16ms 窗上限 6ms）。 |
+| 主机数据与并发 | [ServerContext](../src/app/server.rs) 独占同步订阅、目录恢复、运行时路由、写入回执，以及按 server 独立的 `transfer_slots`（4）与 `preview_slots`（2）信号量。自动补全、用量、配额、Plan Usage 事件均携带原连接并在异步回调中校验 `server.accepts(&origin)`；重连时自动重置配额与用量快照。 |
+| 窗口、连接与通知 | [应用注册表](../src/app/registry.rs)按 `ServerKey` 去重；macOS [窗口底色视图](../src/platform.rs)按 `NSWindow` 指针分表存储避免多窗覆盖。系统通知携带服务器键和会话 UUID；Git 锁、终端、右栏草稿、退出协调均严格按 server 隔离，仅对桌面子进程执行 drain。 |
+| 多实例 CLI 兼容 | [CLI 主机选择](../crates/launcher-daemon/src/cli/host.rs)区分 `None` / `Single` / `Multiple`，本机存在多个受管实例时不再阻断 `remote ...` 或 `--version` 等独立命令。 |
+
+### TypeScript SDK、Web 与移动端
+
+| 边界 | 当前实现 |
+| --- | --- |
+| 共享 SDK | [@launcher/client](../packages/launcher-client/src/index.ts) 为 `LauncherClient` 与传输子连接补齐 `storeId` / `expectedStoreId` / `onStoreId` 握手校验、`hostFileOwner`（`instanceId` → `storeId` → `epoch`）、`ComposerDraftWriter` 归属绑定、按 server 独立上限的 Provider 探测缓存、重连计时器清理，并抽出共享 [DaemonLink](../packages/launcher-client/src/daemon-link.ts)、[ServerRegistry](../packages/launcher-client/src/server-registry.ts) 和 `ServerScopeMap<T>`。 |
+| Web 端 | [DaemonContext](../apps/web/src/lib/daemon-context.tsx) 迁移到共享 `DaemonLink`（含前后台切换感知）、持久 `storeId` 校验与稳定 `serverKey`（[daemonScopeKey](../apps/web/src/lib/connection.ts)）；React Query 键、图片缓存、导航记忆、Provider 探测与输入偏好全部按 `serverKey` / `hostFileOwner` 隔离，`TerminalSurface` 显式接收 `client`；[RuntimeProvider](../apps/web/src/lib/runtime-context.tsx) 将流式缓存与待办映射分桶至 `ServerScopeMap<WebRuntimeBucket>`。 |
+| 移动端 | [DaemonContext](../apps/mobile/src/lib/daemon-context.tsx) 复用 `@launcher/client` 的 `DaemonLink` / `daemon-profile` / `daemon-retry`，接入 `storeId` 校验、`service.subscribe` 退订修复、`removeProfile` 缓存清理、按 `profile.id` 隔离偏好与探测缓存、`persistOrdered` 代次保护、`TerminalConsole` 显式传入 `client`；[RuntimeProvider](../apps/mobile/src/lib/runtime-context.tsx) 将运行时状态分桶至 `ServerScopeMap<MobileRuntimeBucket>`。 |
+
+> 说明：桌面端 `Launcher` 当前仍直接持有唯一 `ServerContext`（适合「每窗一 server」形态）；若未来产品确定采用「单窗多 server 切换 / 统一侧栏」，再将 `ServerContext` 上提到 `Desktop` 实体即可，无需推翻上述隔离层。
 
 ### 生命周期
 

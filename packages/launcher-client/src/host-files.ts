@@ -10,6 +10,7 @@ export function hostFileOwner(client?: LauncherClient | null): string {
   if (!client) return 'disconnected'
   const info = client.daemonInfo
   const owner = info?.instanceId ? 'instance:' + info.instanceId
+    : info?.storeId ? 'store:' + info.storeId
     : info?.epoch ? 'worker:' + info.epoch
     : owners.get(client) ?? 'connection:' + (++anonymous)
   owners.set(client, owner)

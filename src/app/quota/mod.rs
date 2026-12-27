@@ -57,6 +57,15 @@ impl QuotaPage {
                 .collect(),
         }
     }
+
+    pub(super) fn reset_for_reconnect(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.has_observations.clear();
+        self.samples = None;
+        self.history = None;
+        self.error = None;
+        self.hovered_series = None;
+    }
 }
 
 struct RangeEditor {
@@ -261,7 +270,8 @@ impl Launcher {
     fn load_quota_history_for(&mut self, provider: ProviderKind, cx: &mut Context<Self>) {
         self.quota_page.generation += 1;
         let generation = self.quota_page.generation;
-        let daemon = self.server.daemon.client();
+        let origin = self.server.applied_connection();
+        let daemon = origin.client.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -297,7 +307,7 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.quota_page.generation != generation {
+                if !this.server.accepts(&origin) || this.quota_page.generation != generation {
                     return;
                 }
                 match result {

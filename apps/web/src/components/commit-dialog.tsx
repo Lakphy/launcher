@@ -17,6 +17,7 @@ import {
   inspectWorkspaceCommit,
   pushWorkspace,
 } from '@/lib/daemon-api'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import { repositoryLabel } from '@/lib/git-review'
 import { useI18n } from '@/lib/i18n'
@@ -135,7 +136,7 @@ export function CommitDialog({ open, cwd, ...props }: CommitDialogProps) {
     <ModalDialog open={open} onOpenChange={props.onOpenChange}>
       {open ? (
         <CommitDialogBody
-          key={JSON.stringify([config?.address, cwd, props.repository, props.pushOnly])}
+          key={JSON.stringify([daemonScopeKey(config), cwd, props.repository, props.pushOnly])}
           cwd={cwd}
           {...props}
         />

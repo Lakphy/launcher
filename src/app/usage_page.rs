@@ -129,7 +129,8 @@ impl Launcher {
         self.server.usage_history_pending_for = Some(window);
         self.server.usage_history_generation += 1;
         let generation = self.server.usage_history_generation;
-        let daemon = self.server.daemon.client();
+        let origin = self.server.applied_connection();
+        let daemon = origin.client.clone();
         let project_roots: Vec<PathBuf> = self
             .server
             .state
@@ -155,7 +156,9 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.server.usage_history_generation != generation {
+                if !this.server.accepts(&origin)
+                    || this.server.usage_history_generation != generation
+                {
                     return;
                 }
                 this.server.usage_history_pending_for = None;

@@ -190,12 +190,13 @@ impl Launcher {
                     self.composer_autocomplete.results.borrow_mut().take();
                 }
                 let path = project_path.clone();
-                let daemon = self.server.daemon.clone();
+                let origin = self.server.applied_connection();
                 cx.spawn(async move |launcher, cx| {
+                    let client = origin.client.clone();
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            let workspace = launcher_client::WorkspaceClient::new(daemon.client());
+                            let workspace = launcher_client::WorkspaceClient::new(client);
                             match workspace.request(
                                 launcher_client::WorkspaceOperation::DiscoverSlashCommands {
                                     provider,
@@ -215,6 +216,10 @@ impl Launcher {
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
+                            if !launcher.server.accepts(&origin) {
+                                launcher.slash_commands.abandon(token);
+                                return;
+                            }
                             let deferred = launcher.slash_command_requests.finish(&token);
                             match result {
                                 Ok(commands) => {
@@ -320,12 +325,13 @@ impl Launcher {
                     self.mention_file_index_path = None;
                 }
                 let path = project_path.clone();
-                let daemon = self.server.daemon.clone();
+                let origin = self.server.applied_connection();
                 cx.spawn(async move |launcher, cx| {
+                    let client = origin.client.clone();
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            let workspace = launcher_client::WorkspaceClient::new(daemon.client());
+                            let workspace = launcher_client::WorkspaceClient::new(client);
                             match workspace.request(
                                 launcher_client::WorkspaceOperation::ListProjectFiles {
                                     root: path,
@@ -344,6 +350,10 @@ impl Launcher {
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
+                            if !launcher.server.accepts(&origin) {
+                                launcher.mention_files.abandon(token);
+                                return;
+                            }
                             let deferred = launcher.mention_requests.finish(&token);
                             let accepted = match result {
                                 Ok(files) => launcher.mention_files.fulfill(token, files),

@@ -326,6 +326,17 @@ impl ServerContext {
             self.computer_peer = client.clone();
             self.computer_permissions = ComputerPermissions::default();
             self.computer_permission_request_pending = false;
+            self.usage_history = None;
+            self.usage_history_pending_for = None;
+            self.usage_history_scanned_at = None;
+            self.usage_history_generation = self.usage_history_generation.wrapping_add(1);
+            self.plan_usage.clear();
+            self.plan_usage_error.clear();
+            self.plan_usage_pending.clear();
+            self.plan_usage_unconfigured.clear();
+            self.plan_usage_checked_at.clear();
+            self.plan_usage_received_at.clear();
+            self.plan_usage_stale.clear();
             Some(client.clone())
         };
         let mut clear_input = false;

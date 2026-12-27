@@ -39,17 +39,20 @@ function report(cause: unknown) {
 }
 
 export function TerminalSurface({
+  client: explicitClient,
   target,
   visible = true,
   onTitleChange,
   onHostLink,
 }: {
+  client?: import('@launcher/client').LauncherClient | null
   target: TerminalTarget
   visible?: boolean
   onTitleChange?: (title: string) => void
   onHostLink?: (target: HostLink) => void
 }) {
-  const { client } = useDaemon()
+  const { client: contextClient } = useDaemon()
+  const client = explicitClient !== undefined ? explicitClient : contextClient
   const { t } = useI18n()
   const container = useRef<HTMLDivElement>(null)
   const [core, setCore] = useState<GhosttyCore | null>(null)

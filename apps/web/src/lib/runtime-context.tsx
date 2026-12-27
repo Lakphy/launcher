@@ -7,6 +7,7 @@ import {
   mergeSessionEdits,
   liveOptions,
   liveOptionsChanged,
+  ServerScopeMap,
   SessionUpdates,
   canStopBackgroundWork,
   createBackgroundWorkReplay,
@@ -42,6 +43,7 @@ import {
   type ReactNode,
 } from 'react'
 import { toast } from '@ui-sdk/react/toast'
+import { daemonScopeKey } from './connection'
 import { useDaemon } from './daemon-context'
 import { translate, useI18n } from './i18n'
 import {
@@ -160,34 +162,86 @@ interface RuntimeContextValue {
 
 const RuntimeContext = createContext<RuntimeContextValue | null>(null)
 
+class WebRuntimeBucket {
+  readonly entries = new Map<string, RuntimeEntry>()
+  readonly attachRequests = new Map<string, Promise<boolean>>()
+  readonly persistenceTails = new Map<string, Promise<AgentSession>>()
+  readonly settlingTurns = new Map<string, Promise<AgentSession>>()
+  readonly projectionPersistTimers = new Map<string, number>()
+  readonly saveGenerations = new Map<string, number>()
+  readonly optionChanges = new SessionUpdates()
+  readonly pendingSteers = new Map<
+    string,
+    Array<{
+      providerPrompt: string
+      displayContent: string
+      attachments: MessageAttachment[]
+    }>
+  >()
+  readonly responseForksInFlight = new Map<string, number>()
+  readonly restartRequests = new Set<ProviderKind>()
+  lastEpoch: string | null = null
+
+  isSettled(): boolean {
+    return (
+      !this.optionChanges.busy &&
+      !this.persistenceTails.size &&
+      !this.settlingTurns.size &&
+      !this.projectionPersistTimers.size &&
+      !this.responseForksInFlight.size &&
+      !this.restartRequests.size &&
+      ![...this.pendingSteers.values()].some((steers) => steers.length > 0)
+    )
+  }
+
+  resetForEpoch(): void {
+    for (const entry of this.entries.values()) entry.unsubscribe()
+    this.entries.clear()
+    this.attachRequests.clear()
+    this.pendingSteers.clear()
+  }
+
+  dispose(): void {
+    for (const timer of this.projectionPersistTimers.values()) {
+      window.clearTimeout(timer)
+    }
+    this.projectionPersistTimers.clear()
+    for (const entry of this.entries.values()) entry.unsubscribe()
+    this.entries.clear()
+    this.attachRequests.clear()
+    this.persistenceTails.clear()
+    this.settlingTurns.clear()
+    this.saveGenerations.clear()
+    this.pendingSteers.clear()
+    this.responseForksInFlight.clear()
+    this.restartRequests.clear()
+    this.lastEpoch = null
+  }
+}
+
 export function RuntimeProvider({ children }: { children: ReactNode }) {
   const { client, config, phase, connectionCount } = useDaemon()
+  const scopeKey = daemonScopeKey(config)
   const { locale } = useI18n()
   const localeRef = useRef(locale)
   useLayoutEffect(() => { localeRef.current = locale }, [locale])
   const queryClient = useQueryClient()
-  const entries = useRef(new Map<string, RuntimeEntry>())
-  const attachRequests = useRef(new Map<string, Promise<boolean>>())
-  const persistenceTails = useRef(new Map<string, Promise<AgentSession>>())
-  const settlingTurns = useRef(new Map<string, Promise<AgentSession>>())
-  const projectionPersistTimers = useRef(new Map<string, number>())
-  const saveGenerations = useRef(new Map<string, number>())
+  const buckets = useRef(new ServerScopeMap<WebRuntimeBucket>())
+  const activeBucket = buckets.current.getOrCreate(scopeKey, () => new WebRuntimeBucket())
+  const activeBucketRef = useRef(activeBucket)
+  activeBucketRef.current = activeBucket
+  const entries = useMemo(() => ({ get current() { return activeBucketRef.current.entries } }), [])
+  const attachRequests = useMemo(() => ({ get current() { return activeBucketRef.current.attachRequests } }), [])
+  const persistenceTails = useMemo(() => ({ get current() { return activeBucketRef.current.persistenceTails } }), [])
+  const settlingTurns = useMemo(() => ({ get current() { return activeBucketRef.current.settlingTurns } }), [])
+  const projectionPersistTimers = useMemo(() => ({ get current() { return activeBucketRef.current.projectionPersistTimers } }), [])
+  const saveGenerations = useMemo(() => ({ get current() { return activeBucketRef.current.saveGenerations } }), [])
   const sendPromptRef = useRef<RuntimeContextValue['sendPrompt'] | null>(null)
   const steerPromptRef = useRef<RuntimeContextValue['steerPrompt'] | null>(null)
-  const lastEpochRef = useRef<string | null>(null)
-  const optionChanges = useRef(new SessionUpdates())
-  const pendingSteers = useRef(
-    new Map<
-      string,
-      Array<{
-        providerPrompt: string
-        displayContent: string
-        attachments: MessageAttachment[]
-      }>
-    >(),
-  )
-  const responseForksInFlight = useRef(new Map<string, number>())
-  const restartRequests = useRef(new Set<ProviderKind>())
+  const optionChanges = useMemo(() => ({ get current() { return activeBucketRef.current.optionChanges } }), [])
+  const pendingSteers = useMemo(() => ({ get current() { return activeBucketRef.current.pendingSteers } }), [])
+  const responseForksInFlight = useMemo(() => ({ get current() { return activeBucketRef.current.responseForksInFlight } }), [])
+  const restartRequests = useMemo(() => ({ get current() { return activeBucketRef.current.restartRequests } }), [])
   const [restartingProviders, setRestartingProviders] = useState<ReadonlySet<ProviderKind>>(new Set())
   const [runtimes, setRuntimes] = useState<Record<string, RuntimeSummary>>({})
   const [permissions, setPermissions] = useState<
@@ -216,10 +270,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     (session: AgentSession, project?: Project, streamingOnly = false) => {
       if (!config) return
       const previous = queryClient.getQueryData<AgentSession>(
-        daemonKeys.session(config.address, session.id),
+        daemonKeys.session(scopeKey, session.id),
       )
       queryClient.setQueryData(
-        daemonKeys.session(config.address, session.id),
+        daemonKeys.session(scopeKey, session.id),
         session,
       )
       // During high-frequency streaming deltas, avoid rewriting the global
@@ -228,7 +282,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         return
       }
       queryClient.setQueryData<TaskState>(
-        daemonKeys.taskState(config.address),
+        daemonKeys.taskState(scopeKey),
         (current) => {
           if (!current) return current
           const projects = project
@@ -284,7 +338,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const timer = window.setTimeout(() => {
         projectionPersistTimers.current.delete(sessionId)
         const latest = queryClient.getQueryData<AgentSession>(
-          daemonKeys.session(config.address, sessionId),
+          daemonKeys.session(scopeKey, sessionId),
         )
         if (latest) {
           void persistOrdered(latest).catch((error) => toast.error(errorMessage(error)))
@@ -316,7 +370,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (!client || phase !== 'connected' || !config) {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       }
-      const key = daemonKeys.session(config.address, edit.id)
+      const key = daemonKeys.session(scopeKey, edit.id)
       const current = () => queryClient.getQueryData<AgentSession>(key)
       const base = current()
       return optionChanges.current.run(edit.id, async () => {
@@ -385,7 +439,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const finishSettledTurn = useCallback(
     (settled: AgentSession) => {
       if (!config || client?.daemonInfo?.capabilities.includes('daemonRuntime') || settlingTurns.current.has(settled.id)) return
-      const key = daemonKeys.session(config.address, settled.id)
+      const key = daemonKeys.session(scopeKey, settled.id)
       const snapshot = queryClient.getQueryData<AgentSession>(key)
       const operation = persistOrdered(settled)
       settlingTurns.current.set(settled.id, operation)
@@ -482,7 +536,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         }
         if (pendingDeltaQueue.length === 0) return
         const batch = pendingDeltaQueue.splice(0, pendingDeltaQueue.length)
-        const key = daemonKeys.session(config.address, session.id)
+        const key = daemonKeys.session(scopeKey, session.id)
         const current = queryClient.getQueryData<AgentSession>(key)
         const filtered: SequencedEvent[] = []
         const work: BackgroundWorkUpdate[] = []
@@ -518,7 +572,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (client.serverEpoch && event.epoch !== client.serverEpoch) return
         const work = workReplay.read(event)
         if (work) commitWork([work])
-        const key = daemonKeys.session(config.address, session.id)
+        const key = daemonKeys.session(scopeKey, session.id)
         let current = queryClient.getQueryData<AgentSession>(key)
         if (!current || runtimeEventAlreadyApplied(current, event)) {
           if (event.event.kind === 'processExited') removeRuntime(session.id)
@@ -531,7 +585,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         } else if (event.event.kind === 'planUsageUpdated') {
           const incoming = event.event.payload as PlanUsage
           queryClient.setQueryData<PlanUsage | null>(
-            daemonKeys.planUsage(config.address, current.provider),
+            daemonKeys.planUsage(scopeKey, current.provider),
             (previous) => mergeLivePlanUsage(previous, incoming),
           )
         }
@@ -665,22 +719,22 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           }
           void Promise.all([
             queryClient.invalidateQueries({
-              queryKey: ['daemon', config.address, 'workspace'],
+              queryKey: ['daemon', scopeKey, 'workspace'],
             }),
             queryClient.invalidateQueries({
-              queryKey: ['daemon', config.address, 'workspace-repositories'],
+              queryKey: ['daemon', scopeKey, 'workspace-repositories'],
             }),
             queryClient.invalidateQueries({
-              queryKey: ['daemon', config.address, 'workspace-tree'],
+              queryKey: ['daemon', scopeKey, 'workspace-tree'],
             }),
             queryClient.invalidateQueries({
-              queryKey: ['daemon', config.address, 'workspace-file'],
+              queryKey: ['daemon', scopeKey, 'workspace-file'],
             }),
             queryClient.invalidateQueries({
-              queryKey: ['daemon', config.address, 'workspace-diff'],
+              queryKey: ['daemon', scopeKey, 'workspace-diff'],
             }),
             queryClient.invalidateQueries({
-              queryKey: daemonKeys.composerSources(config.address),
+              queryKey: daemonKeys.composerSources(scopeKey),
             }),
           ])
           finishSettledTurn(result.session)
@@ -734,7 +788,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const request = (async () => {
         // The task list also attaches background sessions. Its skeletons have
         // no turn or cursor, so share any in-flight hydration before replay.
-        const key = daemonKeys.session(config.address, session.id)
+        const key = daemonKeys.session(scopeKey, session.id)
         const cached = queryClient.getQueryData<AgentSession>(key)
         if ((cached ?? session).detail_loaded === false) {
           const loaded = await queryClient.fetchQuery({
@@ -849,13 +903,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const binary = probe.path
         if (!binary) throw new Error(translate(language, 'errors.provider_not_installed', { provider: name }))
         if (!client.connected) throw new Error(translate(language, 'errors.daemon_disconnected'))
-        queryClient.setQueryData(daemonKeys.provider(config.address, provider, override), probe)
-        writeProviderProbeCache(browserProviderProbeStorage(), config.address, provider, override, probe)
+        queryClient.setQueryData(daemonKeys.provider(scopeKey, provider, override), probe)
+        writeProviderProbeCache(browserProviderProbeStorage(), scopeKey, provider, override, probe)
         // List rows omit the workspace and provider cursor. Recover any
         // evicted session detail before taking the final busy-state snapshot.
         const sessions = state.sessions.filter((session) => session.provider === provider)
         await Promise.all(sessions.filter((session) => entries.current.has(session.id)).map(async ({ id }) => {
-          const key = daemonKeys.session(config.address, id)
+          const key = daemonKeys.session(scopeKey, id)
           const cached = queryClient.getQueryData<AgentSession>(key)
           if (cached && cached.detail_loaded !== false) return
           const detail = await hydrateSession(client, id)
@@ -865,7 +919,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const targets = []
         for (const summary of sessions) {
           const session = queryClient.getQueryData<AgentSession>(
-            daemonKeys.session(config.address, summary.id),
+            daemonKeys.session(scopeKey, summary.id),
           ) ?? summary
           const entry = entries.current.get(session.id)
           if (
@@ -900,7 +954,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const failed = results.find((result) => result.status === 'rejected')
         if (failed) throw failed.reason
         void queryClient.invalidateQueries({
-          queryKey: [...daemonKeys.providers(config.address), 'inspect', provider],
+          queryKey: [...daemonKeys.providers(scopeKey), 'inspect', provider],
         })
         toast.success(translate(language, targets.length ? 'models.restarted' : 'models.restart_idle', {
           provider: name,
@@ -938,7 +992,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         : attachments.some((a) => a.tag) ? providerPromptOverride : providerPromptOverride.trim()
       await optionChanges.current.ready(inputSession.id)
       const currentSession = queryClient.getQueryData<AgentSession>(
-        daemonKeys.session(config.address, inputSession.id),
+        daemonKeys.session(scopeKey, inputSession.id),
       ) ?? inputSession
       if (queuedMessageId && (currentSession.status !== 'idle' ||
         currentSession.queued_messages?.[0]?.id !== queuedMessageId ||
@@ -996,18 +1050,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
           if (!runtime && !managed) {
             const settings = await queryClient.fetchQuery({
-              queryKey: daemonKeys.settings(config.address),
+              queryKey: daemonKeys.settings(scopeKey),
               queryFn: () => loadDaemonSettings(client),
               staleTime: 60_000,
             })
             const binaryOverride = settings.provider_binary_overrides?.[currentSession.provider] ?? null
             const providerProbe = await queryClient.fetchQuery({
-              queryKey: daemonKeys.provider(config.address, currentSession.provider, binaryOverride),
+              queryKey: daemonKeys.provider(scopeKey, currentSession.provider, binaryOverride),
               queryFn: async () => {
                 const data = await probeProvider(client, currentSession.provider, settings)
                 writeProviderProbeCache(
                   browserProviderProbeStorage(),
-                  config.address,
+                  scopeKey,
                   currentSession.provider,
                   binaryOverride,
                   data,
@@ -1029,7 +1083,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             session,
             project,
             prompt || attachments[0]?.name || 'task',
-            { queryClient, address: config.address, projectlessRoot: state.projectlessRoot },
+            { queryClient, address: scopeKey, projectlessRoot: state.projectlessRoot },
           )
           if (!client.daemonInfo?.capabilities.includes('daemonRuntime')) session = await persistOrdered(session)
           cacheSession(session)
@@ -1100,7 +1154,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       }
       const currentSession = queryClient.getQueryData<AgentSession>(
-        daemonKeys.session(config.address, inputSession.id),
+        daemonKeys.session(scopeKey, inputSession.id),
       ) ?? inputSession
       // Activating a goal on an idle thread makes Codex pursue it right away,
       // so begin its turn optimistically — the way a submission's turn begins
@@ -1158,7 +1212,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           })
           window.setTimeout(() => {
             const cached = queryClient.getQueryData<AgentSession>(
-              daemonKeys.session(config.address, currentSession.id),
+              daemonKeys.session(scopeKey, currentSession.id),
             )
             const pursuit = cached?.turns.at(-1)
             if (
@@ -1201,18 +1255,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       let binary = ''
       if (!client.daemonInfo?.capabilities.includes('daemonRuntime')) {
         const settings = await queryClient.fetchQuery({
-          queryKey: daemonKeys.settings(config.address),
+          queryKey: daemonKeys.settings(scopeKey),
           queryFn: () => loadDaemonSettings(client),
           staleTime: 60_000,
         })
         const binaryOverride = settings.provider_binary_overrides?.[currentSession.provider] ?? null
         const providerProbe = await queryClient.fetchQuery({
-          queryKey: daemonKeys.provider(config.address, currentSession.provider, binaryOverride),
+          queryKey: daemonKeys.provider(scopeKey, currentSession.provider, binaryOverride),
           queryFn: async () => {
             const data = await probeProvider(client, currentSession.provider, settings)
             writeProviderProbeCache(
               browserProviderProbeStorage(),
-              config.address,
+              scopeKey,
               currentSession.provider,
               binaryOverride,
               data,
@@ -1238,7 +1292,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         optimisticSession ?? currentSession,
         project,
         namingPrompt,
-        { queryClient, address: config.address, projectlessRoot: state.projectlessRoot },
+        { queryClient, address: scopeKey, projectlessRoot: state.projectlessRoot },
       )
       session = await persistOrdered(session)
       cacheSession(session)
@@ -1280,7 +1334,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           ].filter(Boolean).join(' ')
         : attachments.some((a) => a.tag) ? providerPromptOverride : providerPromptOverride.trim()
       await optionChanges.current.ready(session.id)
-      const key = config && daemonKeys.session(config.address, session.id)
+      const key = config && daemonKeys.session(scopeKey, session.id)
       const latest = () => key && queryClient.getQueryData<AgentSession>(key)
       const current = latest() ?? session
       if (queuedMessage && !current.queued_messages?.some((q) => q.id === queuedMessage.id)) return
@@ -1338,7 +1392,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const removeQueuedMessage = useCallback(
     async (sessionId: string, messageId: string) => {
       if (!config) throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
-      const key = daemonKeys.session(config.address, sessionId)
+      const key = daemonKeys.session(scopeKey, sessionId)
       const session = queryClient.getQueryData<AgentSession>(key)
       if (!session) throw new Error(translate(localeRef.current, 'errors.task_not_loaded'))
       const next = {
@@ -1357,7 +1411,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const runtime = entries.current.get(sessionId)
       if (!runtime) throw new Error(translate(localeRef.current, 'errors.no_live_runtime'))
       if (client.daemonInfo?.capabilities.includes('daemonRuntime')) {
-        const session = config && queryClient.getQueryData<AgentSession>(daemonKeys.session(config.address, sessionId))
+        const session = config && queryClient.getQueryData<AgentSession>(daemonKeys.session(scopeKey, sessionId))
         const turn = session?.turns.at(-1)
         if (turn?.status === 'running' && (observedTurn === undefined || turn.id === observedTurn)) {
           await client.request({ type: 'cancelTurn', turnId: turn.id }, sessionId, runtime.runtimeId)
@@ -1392,7 +1446,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const markWorking = useCallback((sessionId: string, runtime: RuntimeEntry) => {
     if (!config || runtime.permission || runtime.userInput) return
-    const session = queryClient.getQueryData<AgentSession>(daemonKeys.session(config.address, sessionId))
+    const session = queryClient.getQueryData<AgentSession>(daemonKeys.session(scopeKey, sessionId))
     if (session?.status === 'waiting' && session.turns.at(-1)?.status === 'running'
         && session.runtime_event_cursor?.runtime_id === runtime.runtimeId) {
       cacheSession({ ...session, status: 'working' })
@@ -1524,7 +1578,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         }
         cacheSession(response.session)
         await queryClient.invalidateQueries({
-          queryKey: daemonKeys.taskState(config.address),
+          queryKey: daemonKeys.taskState(scopeKey),
         })
         return response.session
       } finally {
@@ -1555,52 +1609,36 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [client, phase, hasLiveBackgroundWork, refreshBackgroundWork])
 
   useEffect(() => client?.service?.registerSaveGuard(() =>
-    !optionChanges.current.busy && !persistenceTails.current.size && !settlingTurns.current.size &&
-    !projectionPersistTimers.current.size && !responseForksInFlight.current.size &&
-    !restartRequests.current.size &&
-    ![...pendingSteers.current.values()].some((steers) => steers.length > 0)
-  ), [client])
+    buckets.current.get(scopeKey)?.isSettled() ?? true
+  ), [client, scopeKey])
 
   // If the daemon restarted (epoch changed) across a reconnect, drop stale
   // local runtime entries so the next attach/send starts fresh.
   useEffect(() => {
     if (!client || phase !== 'connected') return
+    const bucket = buckets.current.getOrCreate(scopeKey, () => new WebRuntimeBucket())
     const epoch = client.serverEpoch
-    if (epoch && lastEpochRef.current && lastEpochRef.current !== epoch) {
-      for (const entry of entries.current.values()) entry.unsubscribe()
-      entries.current.clear()
-      attachRequests.current.clear()
-      pendingSteers.current.clear()
+    if (epoch && bucket.lastEpoch && bucket.lastEpoch !== epoch) {
+      bucket.resetForEpoch()
       setRuntimes({})
       setPermissions({})
       setUserInputs({})
       setBackgroundWork({})
     }
-    if (epoch) lastEpochRef.current = epoch
-  }, [client, phase, connectionCount])
+    if (epoch) bucket.lastEpoch = epoch
+  }, [client, phase, connectionCount, scopeKey])
 
   useEffect(() => {
-    const current = entries.current
-    const persistTimers = projectionPersistTimers.current
-    for (const timer of persistTimers.values()) {
-      window.clearTimeout(timer)
-    }
-    persistTimers.clear()
-    attachRequests.current.clear()
-    persistenceTails.current.clear()
-    settlingTurns.current.clear()
-    saveGenerations.current.clear()
-    pendingSteers.current.clear()
-    responseForksInFlight.current.clear()
+    const ownedKey = scopeKey
+    buckets.current.getOrCreate(ownedKey, () => new WebRuntimeBucket())
     return () => {
-      for (const timer of persistTimers.values()) {
-        window.clearTimeout(timer)
-      }
-      persistTimers.clear()
-      for (const entry of current.values()) entry.unsubscribe()
-      current.clear()
+      buckets.current.dispose(ownedKey, (bucket) => bucket.dispose())
     }
-  }, [client])
+  }, [client, scopeKey])
+
+  useEffect(() => () => {
+    buckets.current.disposeAll((bucket) => bucket.dispose())
+  }, [])
 
   const value = useMemo<RuntimeContextValue>(
     () => ({

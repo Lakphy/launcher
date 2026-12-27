@@ -8,14 +8,19 @@ pub use credentials::{SavedRemote, file_token, profile_path, read_private};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ProbeError;
 use crate::client::probe_url;
-use crate::persistence::{default_app_settings_path, write_json_atomically};
+use crate::persistence::{
+    clear_service_binding_at, default_app_settings_path, default_service_bindings_path,
+    write_json_atomically,
+};
 
 /// Identifies a local configuration, independent of remote identity and of
 /// the lifetime of any socket. The built-in daemon has a single reserved key.
@@ -57,6 +62,18 @@ enum Source {
     Named { name: String, path: PathBuf },
 }
 
+/// Public metadata for a profile stored in `server-profiles.json`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileSummary {
+    pub key: ServerKey,
+    pub slot: String,
+    pub address: String,
+    pub display_name: Option<String>,
+    pub instance_id: Option<Uuid>,
+    pub store_id: Option<Uuid>,
+    pub is_named: bool,
+}
+
 /// Deliberately neither serializable nor printable. A named credential remains
 /// a reference until a connection is requested.
 #[derive(Clone)]
@@ -65,9 +82,11 @@ pub struct RemoteProfile {
     pub address: String,
     pub instance_id: Option<Uuid>,
     pub store_id: Option<Uuid>,
+    observed_pins: Arc<Mutex<(Option<Uuid>, Option<Uuid>)>>,
     display_name: Option<String>,
     source: Source,
     index: PathBuf,
+    bindings: Option<PathBuf>,
 }
 
 fn index_path() -> PathBuf {
@@ -76,10 +95,48 @@ fn index_path() -> PathBuf {
 
 impl RemoteProfile {
     pub fn named(name: &str) -> Result<Self> {
-        Self::named_at(name, profile_path(name)?, index_path())
+        Self::named_with_bindings(
+            name,
+            profile_path(name)?,
+            index_path(),
+            Some(default_service_bindings_path()),
+        )
     }
 
+    pub fn list() -> Result<Vec<ProfileSummary>> {
+        Self::list_at(&index_path())
+    }
+
+    fn list_at(index: &Path) -> Result<Vec<ProfileSummary>> {
+        let records = read_records_locked(index)?;
+        Ok(records
+            .into_iter()
+            .map(|(slot, record)| {
+                let is_named = !slot.contains("://");
+                ProfileSummary {
+                    key: record.key,
+                    slot,
+                    address: record.address,
+                    display_name: record.display_name,
+                    instance_id: record.instance_id,
+                    store_id: record.store_id,
+                    is_named,
+                }
+            })
+            .collect())
+    }
+
+    #[cfg(test)]
     fn named_at(name: &str, path: PathBuf, index: PathBuf) -> Result<Self> {
+        Self::named_with_bindings(name, path, index, None)
+    }
+
+    fn named_with_bindings(
+        name: &str,
+        path: PathBuf,
+        index: PathBuf,
+        bindings: Option<PathBuf>,
+    ) -> Result<Self> {
         // The CLI name is a stable credential reference, independent of the
         // display label. Repointing it retires its old key and pins.
         let record = update_record(&index, name, |old| {
@@ -96,20 +153,37 @@ impl RemoteProfile {
             address: record.address,
             instance_id: record.instance_id,
             store_id: record.store_id,
+            observed_pins: Arc::new(Mutex::new((record.instance_id, record.store_id))),
             display_name: record.display_name,
             source: Source::Named {
                 name: name.into(),
                 path,
             },
             index,
+            bindings,
         })
     }
 
     pub fn environment(address: &str, token: String) -> Result<Self> {
-        Self::environment_at(address, token, index_path())
+        Self::environment_with_bindings(
+            address,
+            token,
+            index_path(),
+            Some(default_service_bindings_path()),
+        )
     }
 
+    #[cfg(test)]
     fn environment_at(address: &str, token: String, index: PathBuf) -> Result<Self> {
+        Self::environment_with_bindings(address, token, index, None)
+    }
+
+    fn environment_with_bindings(
+        address: &str,
+        token: String,
+        index: PathBuf,
+        bindings: Option<PathBuf>,
+    ) -> Result<Self> {
         ensure!(!token.is_empty(), ProbeError::Authentication);
         let address = probe_url(address)?.to_string();
         // An environment endpoint has no alias. A URL cannot be a legal CLI
@@ -123,10 +197,16 @@ impl RemoteProfile {
             address,
             instance_id: None,
             store_id: None,
+            observed_pins: Arc::new(Mutex::new((None, None))),
             display_name: record.display_name,
             source: Source::Environment(token),
             index,
+            bindings,
         })
+    }
+
+    pub fn pins(&self) -> (Option<Uuid>, Option<Uuid>) {
+        *self.observed_pins.lock()
     }
 
     fn slot(&self) -> &str {
@@ -159,12 +239,22 @@ impl RemoteProfile {
 
     /// Retire the desktop routing key after disconnecting. This operation
     /// never removes a CLI credential, changes the daemon or edits its data.
-    /// A delayed request for an older binding cannot remove its successor.
+    /// When no remaining profile still targets this canonical address, its
+    /// address->instance binding is also cleared so a rebuilt host can be
+    /// explicitly re-trusted. A delayed request for an older binding cannot
+    /// remove its successor.
     pub fn forget(self) -> Result<()> {
-        edit_record(&self.index, self.slot(), |old| {
+        let mut address_still_referenced = false;
+        edit_record_with_all(&self.index, self.slot(), |old, all| {
             self.current_record(old)?;
+            address_still_referenced = all
+                .iter()
+                .any(|(slot, entry)| slot != self.slot() && entry.address == self.address);
             Ok(None)
         })?;
+        if !address_still_referenced && let Some(bindings) = &self.bindings {
+            clear_service_binding_at(bindings, &self.address)?;
+        }
         Ok(())
     }
 
@@ -186,8 +276,9 @@ impl RemoteProfile {
                     probe_url(&saved.address)?.as_str() == self.address,
                     ProbeError::InstanceMismatch
                 );
-                check_pin(saved.instance_id, self.instance_id)?;
-                check_pin(saved.store_id, self.store_id)?;
+                let (instance_id, store_id) = self.pins();
+                check_pin(saved.instance_id, instance_id, ProbeError::InstanceMismatch)?;
+                check_pin(saved.store_id, store_id, ProbeError::StoreMismatch)?;
                 saved.secret(name)
             }
         }
@@ -206,7 +297,7 @@ impl RemoteProfile {
             // supervisor. Managed address bindings still apply.
             return Ok(());
         };
-        update_record(&self.index, name, |old| {
+        let record = update_record(&self.index, name, |old| {
             let mut record = self.current_record(old)?;
             let saved = SavedRemote::read(path)?;
             ensure!(
@@ -214,24 +305,29 @@ impl RemoteProfile {
                 ProbeError::InstanceMismatch
             );
             record.merge_config(&saved)?;
-            check_pin(record.instance_id, instance_id)?;
-            check_pin(record.store_id, store_id)?;
+            check_pin(record.instance_id, instance_id, ProbeError::InstanceMismatch)?;
+            check_pin(record.store_id, store_id, ProbeError::StoreMismatch)?;
             record.instance_id = instance_id;
             record.store_id = store_id;
             Ok(record)
         })
-        .map(|_| ())
         .map_err(|error| {
             error
                 .downcast::<ProbeError>()
                 .unwrap_or(ProbeError::InvalidResponse)
-        })
+        })?;
+        *self.observed_pins.lock() = (record.instance_id, record.store_id);
+        Ok(())
     }
 }
 
-fn check_pin(expected: Option<Uuid>, observed: Option<Uuid>) -> Result<(), ProbeError> {
+fn check_pin(
+    expected: Option<Uuid>,
+    observed: Option<Uuid>,
+    error: ProbeError,
+) -> Result<(), ProbeError> {
     if observed.is_some_and(|id| id.is_nil()) || expected.is_some() && expected != observed {
-        return Err(ProbeError::InstanceMismatch);
+        return Err(error);
     }
     Ok(())
 }
@@ -263,12 +359,40 @@ impl Record {
     fn merge_config(&mut self, saved: &SavedRemote) -> Result<(), ProbeError> {
         let instance = self.instance_id.or(saved.instance_id);
         let store = self.store_id.or(saved.store_id);
-        check_pin(saved.instance_id, instance)?;
-        check_pin(saved.store_id, store)?;
+        check_pin(saved.instance_id, instance, ProbeError::InstanceMismatch)?;
+        check_pin(saved.store_id, store, ProbeError::StoreMismatch)?;
         self.instance_id = instance;
         self.store_id = store;
         Ok(())
     }
+}
+
+fn read_records_locked(path: &Path) -> Result<BTreeMap<String, Record>> {
+    if !path.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    fs::create_dir_all(path.parent().context("missing profile directory")?)?;
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options.open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let records: BTreeMap<String, Record> = match fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data)
+            .map_err(|_| anyhow::anyhow!("invalid server profile index"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut keys = HashSet::from([ServerKey::LOCAL]);
+    ensure!(
+        records.values().all(|entry| keys.insert(entry.key)),
+        "duplicate server key"
+    );
+    Ok(records)
 }
 
 // Serialize read/modify/write across processes as well as supervisors. Atomic
@@ -278,13 +402,14 @@ fn update_record(
     slot: &str,
     update: impl FnOnce(Option<Record>) -> Result<Record>,
 ) -> Result<Record> {
-    edit_record(path, slot, |old| update(old).map(Some))?.context("missing updated profile")
+    edit_record_with_all(path, slot, |old, _| update(old).map(Some))?
+        .context("missing updated profile")
 }
 
-fn edit_record(
+fn edit_record_with_all(
     path: &Path,
     slot: &str,
-    update: impl FnOnce(Option<Record>) -> Result<Option<Record>>,
+    update: impl FnOnce(Option<Record>, &BTreeMap<String, Record>) -> Result<Option<Record>>,
 ) -> Result<Option<Record>> {
     fs::create_dir_all(path.parent().context("missing profile directory")?)?;
     let mut options = File::options();
@@ -307,9 +432,9 @@ fn edit_record(
         records.values().all(|entry| keys.insert(entry.key)),
         "duplicate server key"
     );
-    let current = records.get(slot);
-    let next = update(current.cloned())?;
-    if current != next.as_ref() {
+    let current = records.get(slot).cloned();
+    let next = update(current.clone(), &records)?;
+    if current != next {
         if let Some(record) = &next {
             records.insert(slot.to_owned(), record.clone());
         } else {

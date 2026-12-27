@@ -3,7 +3,8 @@ import type { ProviderKind, ProviderProbe } from './generated'
 const CACHE_KEY = 'launcher.provider-probes.v1'
 const CACHE_VERSION = 1
 const CACHE_MAX_AGE = 30 * 24 * 60 * 60 * 1_000
-const CACHE_MAX_ENTRIES = 32
+const CACHE_MAX_ENTRIES_PER_SERVER = 16
+const CACHE_MAX_SERVERS = 32
 
 export const PROVIDER_PROBE_CACHE_STALE_TIME = 24 * 60 * 60 * 1_000
 
@@ -61,7 +62,7 @@ export async function validatedProviderProbe(
 
 export function writeProviderProbeCache(
   storage: StorageLike | null,
-  address: string,
+  serverKey: string,
   provider: ProviderKind,
   binaryOverride: string | null,
   data: ProviderProbeResult,
@@ -69,17 +70,63 @@ export function writeProviderProbeCache(
 ): void {
   if (!storage) return
   const state = readState(storage) ?? { version: CACHE_VERSION, entries: {} }
-  const entries = Object.fromEntries(
-    Object.entries(state.entries)
-      .filter(([, entry]) => now - entry.updatedAt <= CACHE_MAX_AGE)
-      .sort(([, left], [, right]) => right.updatedAt - left.updatedAt)
-      .slice(0, CACHE_MAX_ENTRIES - 1),
+  const nextKey = entryKey(serverKey, provider)
+  const fresh = Object.entries(state.entries).filter(
+    ([key, entry]) => key !== nextKey && now - entry.updatedAt <= CACHE_MAX_AGE,
   )
-  entries[entryKey(address, provider)] = { binaryOverride, data, updatedAt: now }
+  const byServer = new Map<string, [string, CachedProviderProbe][]>()
+  for (const pair of fresh) {
+    const owner = entryServerKey(pair[0])
+    const list = byServer.get(owner) ?? []
+    list.push(pair)
+    byServer.set(owner, list)
+  }
+  // Keep every server isolated under its own per-server cap so connecting to
+  // multiple servers never evicts another server's cached provider probes.
+  const activeServers = [...byServer.entries()]
+    .map(([owner, list]) => {
+      list.sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
+      const cap = owner === serverKey ? CACHE_MAX_ENTRIES_PER_SERVER - 1 : CACHE_MAX_ENTRIES_PER_SERVER
+      const trimmed = list.slice(0, cap)
+      const latest = owner === serverKey ? now : (trimmed[0]?.[1].updatedAt ?? 0)
+      return { owner, latest, trimmed }
+    })
+    .sort((a, b) => b.latest - a.latest)
+    .slice(0, CACHE_MAX_SERVERS)
+  const entries: Record<string, CachedProviderProbe> = {}
+  for (const group of activeServers) {
+    for (const [key, entry] of group.trimmed) entries[key] = entry
+  }
+  entries[nextKey] = { binaryOverride, data, updatedAt: now }
   try {
     storage.setItem(CACHE_KEY, JSON.stringify({ version: CACHE_VERSION, entries }))
   } catch {
     // A catalog cache is disposable; quota and privacy-mode failures are safe.
+  }
+}
+
+export function clearProviderProbeCache(
+  storage: StorageLike | null,
+  serverKey: string,
+): void {
+  if (!storage) return
+  const state = readState(storage)
+  if (!state) return
+  const prefix = `${serverKey}\u0000`
+  const entries: Record<string, CachedProviderProbe> = {}
+  let changed = false
+  for (const [key, entry] of Object.entries(state.entries)) {
+    if (key.startsWith(prefix)) {
+      changed = true
+    } else {
+      entries[key] = entry
+    }
+  }
+  if (!changed) return
+  try {
+    storage.setItem(CACHE_KEY, JSON.stringify({ version: CACHE_VERSION, entries }))
+  } catch {
+    // Ignore disposable cache write errors.
   }
 }
 
@@ -129,6 +176,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function entryKey(address: string, provider: ProviderKind): string {
-  return `${address}\u0000${provider}`
+function entryKey(serverKey: string, provider: ProviderKind): string {
+  return `${serverKey}\u0000${provider}`
+}
+
+function entryServerKey(key: string): string {
+  const separator = key.indexOf('\u0000')
+  return separator < 0 ? key : key.slice(0, separator)
 }

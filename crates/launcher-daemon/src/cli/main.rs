@@ -163,6 +163,7 @@ fn main() -> ExitCode {
                 Some(ProbeError::InvalidAddress) => (2, "invalidAddress"),
                 Some(ProbeError::Authentication) => (4, "authenticationFailed"),
                 Some(ProbeError::InstanceMismatch) => (6, "instanceMismatch"),
+                Some(ProbeError::StoreMismatch) => (6, "storeMismatch"),
                 Some(ProbeError::NotManaged) => (6, "notManaged"),
                 Some(ProbeError::Protocol) => (6, "incompatibleProtocol"),
                 Some(ProbeError::Timeout) => (3, "timeout"),

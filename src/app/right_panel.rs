@@ -4627,6 +4627,11 @@ impl Launcher {
             prefs.markdown_preview = forced_source || !prefs.markdown_preview;
         }
         self.save_device_preferences();
+        Desktop::broadcast_device_change(
+            self.server.key(),
+            registry::DeviceChange::Preferences,
+            cx,
+        );
         cx.notify();
     }
 

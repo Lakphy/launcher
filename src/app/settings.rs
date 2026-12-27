@@ -1583,6 +1583,7 @@ impl Launcher {
         self.device.edit().render_math = enabled;
         self.remeasure_font_sized_surfaces();
         self.save_device_preferences();
+        Desktop::broadcast_device_change(self.server.key(), registry::DeviceChange::RenderMath, cx);
         cx.notify();
     }
 
@@ -1597,6 +1598,11 @@ impl Launcher {
         crate::theme::sync_gpui_component_font_sizes(size, self.device.read().code_font_size, cx);
         self.remeasure_font_sized_surfaces();
         self.save_device_preferences();
+        Desktop::broadcast_device_change(
+            self.server.key(),
+            registry::DeviceChange::UiFontSize(size),
+            cx,
+        );
         window.refresh();
         cx.notify();
     }
@@ -1610,6 +1616,11 @@ impl Launcher {
         crate::theme::sync_gpui_component_font_sizes(self.device.read().ui_font_size, size, cx);
         self.remeasure_font_sized_surfaces();
         self.save_device_preferences();
+        Desktop::broadcast_device_change(
+            self.server.key(),
+            registry::DeviceChange::CodeFontSize,
+            cx,
+        );
         cx.notify();
     }
 
@@ -2171,22 +2182,46 @@ impl Launcher {
         self.device.edit().theme = preference;
         crate::theme::apply_theme_preference(preference, window, cx);
         self.save_device_preferences();
+        Desktop::broadcast_device_change(
+            self.server.key(),
+            registry::DeviceChange::Theme(preference),
+            cx,
+        );
         cx.notify();
     }
 
-    fn set_language(
+    pub(super) fn apply_device_change(
         &mut self,
-        language: crate::i18n::AppLanguage,
+        change: registry::DeviceChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.device.read().language == language {
-            return;
+        match change {
+            registry::DeviceChange::Theme(preference) => {
+                crate::theme::apply_theme_preference(preference, window, cx);
+                cx.notify();
+            }
+            registry::DeviceChange::Language => self.refresh_localized_ui(window, cx),
+            registry::DeviceChange::UiFontSize(size) => {
+                window.set_rem_size(px(size));
+                self.remeasure_font_sized_surfaces();
+                window.refresh();
+                cx.notify();
+            }
+            registry::DeviceChange::CodeFontSize | registry::DeviceChange::RenderMath => {
+                self.remeasure_font_sized_surfaces();
+                cx.notify();
+            }
+            registry::DeviceChange::Sidebar => {
+                self.sidebar_rows_fingerprint.set(None);
+                self.server.git.sidebar_branch_scan.invalidate();
+                cx.notify();
+            }
+            registry::DeviceChange::Preferences => cx.notify(),
         }
+    }
 
-        self.device.edit().language = language;
-        crate::i18n::set_language(language);
-        gpui_component::set_locale(&*rust_i18n::locale());
+    fn refresh_localized_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.do_anything"), cx)
         });
@@ -2232,6 +2267,24 @@ impl Launcher {
         if let Some(AppPage::Provider(provider)) = self.active_page {
             self.ensure_provider_inspection(provider, true, cx);
         }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn set_language(
+        &mut self,
+        language: crate::i18n::AppLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.device.read().language == language {
+            return;
+        }
+
+        self.device.edit().language = language;
+        crate::i18n::set_language(language);
+        gpui_component::set_locale(&*rust_i18n::locale());
+        self.refresh_localized_ui(window, cx);
 
         let updater_available = cx
             .try_global::<crate::updater::UpdaterState>()
@@ -2239,8 +2292,7 @@ impl Launcher {
             .is_some();
         crate::set_app_menus(cx, updater_available);
         self.save_device_preferences();
-        window.refresh();
-        cx.notify();
+        Desktop::broadcast_device_change(self.server.key(), registry::DeviceChange::Language, cx);
     }
 }
 

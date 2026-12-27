@@ -56,18 +56,25 @@ pub struct SavedRemote {
     pub token_file: Option<PathBuf>,
 }
 
-pub fn profile_path(name: &str) -> Result<PathBuf> {
-    ensure!(
-        (1..=64).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "remote name must contain only letters, digits, '-' or '_'"
-    );
+pub fn remotes_dir() -> Result<PathBuf> {
     Ok(dirs::home_dir()
         .context("no home directory")?
-        .join(".launcher/remotes")
-        .join(format!("{name}.json")))
+        .join(".launcher/remotes"))
+}
+
+pub fn valid_remote_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn profile_path(name: &str) -> Result<PathBuf> {
+    ensure!(
+        valid_remote_name(name),
+        "remote name must contain only letters, digits, '-' or '_'"
+    );
+    Ok(remotes_dir()?.join(format!("{name}.json")))
 }
 
 pub fn file_token(path: &Path) -> Result<String> {
@@ -89,6 +96,63 @@ const SERVICE: &str = "dev.lakphy.launcher.daemon";
 impl SavedRemote {
     pub fn load(name: &str) -> Result<Self> {
         Self::read(&profile_path(name)?)
+    }
+
+    pub fn list_names() -> Result<Vec<String>> {
+        Self::list_names_in(&remotes_dir()?)
+    }
+
+    pub(super) fn list_names_in(dir: &Path) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if valid_remote_name(stem) {
+                names.push(stem.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Delete the CLI remote descriptor and, when backed by Keychain, remove
+    /// its stored secret. Never touches a user-supplied `--token-file`.
+    pub fn remove(name: &str) -> Result<()> {
+        let path = profile_path(name)?;
+        Self::remove_at(name, &path)
+    }
+
+    pub(super) fn remove_at(name: &str, path: &Path) -> Result<()> {
+        let saved = match Self::read(path) {
+            Ok(saved) => Some(saved),
+            Err(_) => None,
+        };
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(saved) = saved
+            && saved.token_file.is_none()
+        {
+            let account = format!("{name}@{}", saved.address);
+            let _ = security_framework::passwords::delete_generic_password(SERVICE, &account);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (name, saved);
+        Ok(())
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {

@@ -99,20 +99,23 @@ fn named_pins_survive_restart_and_cannot_be_overwritten_or_downgraded() -> Resul
     let concurrent = files.named("home")?;
     assert_eq!(first.instance_id, instance);
     first.bind(instance, store)?;
-    let mismatch = Err(ProbeError::InstanceMismatch);
-    assert_eq!(concurrent.bind(instance, Some(Uuid::new_v4())), mismatch);
-    assert_eq!(first.bind(instance, None), mismatch);
-    assert_eq!(first.bind(None, store), mismatch);
+    assert_eq!(first.pins(), (instance, store));
+    assert_eq!(
+        concurrent.bind(instance, Some(Uuid::new_v4())),
+        Err(ProbeError::StoreMismatch)
+    );
+    assert_eq!(first.bind(instance, None), Err(ProbeError::StoreMismatch));
+    assert_eq!(first.bind(None, store), Err(ProbeError::InstanceMismatch));
     let loaded = files.named("home")?;
     assert_eq!(loaded.store_id, store);
     assert_eq!(loaded.key, first.key);
     // Repointing the same alias must also retire a late first-use result.
     files.configure("home", "wss://other.example", None);
-    assert_eq!(first.bind(instance, store), mismatch);
+    assert_eq!(first.bind(instance, store), Err(ProbeError::InstanceMismatch));
     let new = files.named("home")?;
     assert_ne!(new.key, first.key);
     assert_eq!((new.instance_id, new.store_id), (None, None));
-    assert_eq!(first.bind(instance, store), mismatch);
+    assert_eq!(first.bind(instance, store), Err(ProbeError::InstanceMismatch));
     Ok(())
 }
 
@@ -185,5 +188,72 @@ fn forgetting_retires_one_route_without_deleting_a_shared_credential() -> Result
     assert!(original.forget().is_err());
     assert_eq!(files.named("office")?.key, reopened.key);
     assert_eq!(files.env("wss://home.example", "other")?.key, other.key);
+    Ok(())
+}
+
+#[test]
+fn forgetting_clears_unused_address_binding_and_keeps_shared_ones() -> Result<()> {
+    let files = Fixture::new();
+    let bindings = files.0.join("remote-instances.json");
+    let address = "wss://office.example";
+    let instance = Uuid::new_v4();
+    let canonical = probe_url(address)?.to_string();
+    write_json_atomically(&bindings, &BTreeMap::from([(canonical.clone(), instance)]))?;
+    files.configure("first", address, Some(instance));
+    files.configure("second", address, Some(instance));
+    let first = RemoteProfile::named_with_bindings(
+        "first",
+        files.0.join("first"),
+        files.index(),
+        Some(bindings.clone()),
+    )?;
+    let second = RemoteProfile::named_with_bindings(
+        "second",
+        files.0.join("second"),
+        files.index(),
+        Some(bindings.clone()),
+    )?;
+    assert_eq!(RemoteProfile::list_at(&files.index())?.len(), 2);
+    // Still referenced by `second`, so the address binding stays intact.
+    first.forget()?;
+    let saved: BTreeMap<String, Uuid> = serde_json::from_slice(&fs::read(&bindings)?)?;
+    assert_eq!(saved.get(&canonical), Some(&instance));
+    // Removing the last profile for that address clears the stale binding.
+    second.forget()?;
+    let saved: BTreeMap<String, Uuid> = serde_json::from_slice(&fs::read(&bindings)?)?;
+    assert!(!saved.contains_key(&canonical));
+    Ok(())
+}
+
+#[test]
+fn bind_keeps_in_memory_pins_synchronized_for_secret_checks() -> Result<()> {
+    let files = Fixture::new();
+    let token = files.0.join("token");
+    fs::write(&token, "top-secret\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600))?;
+    }
+    let remotes_dir = files.0.join("remotes");
+    let path = remotes_dir.join("office.json");
+    let mut saved = SavedRemote {
+        address: "wss://office.example".into(),
+        instance_id: None,
+        store_id: None,
+        token_file: Some(token),
+    };
+    saved.write("office", &path, "")?;
+    let profile = RemoteProfile::named_at("office", path.clone(), files.index())?;
+    let store_id = Uuid::new_v4();
+    profile.bind(None, Some(store_id))?;
+    // Updating the saved remote on disk with the learned store_id must not
+    // cause the existing in-memory RemoteProfile handle to reject secret().
+    saved.store_id = Some(store_id);
+    saved.write("office", &path, "")?;
+    assert_eq!(profile.secret()?, "top-secret");
+    assert_eq!(SavedRemote::list_names_in(&remotes_dir)?, vec!["office"]);
+    SavedRemote::remove_at("office", &path)?;
+    assert!(SavedRemote::list_names_in(&remotes_dir)?.is_empty());
     Ok(())
 }

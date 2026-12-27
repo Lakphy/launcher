@@ -7,6 +7,7 @@ import {
   mergeSessionEdits,
   liveOptions,
   liveOptionsChanged,
+  ServerScopeMap,
   SessionUpdates,
   canStopBackgroundWork,
   createBackgroundWorkReplay,
@@ -36,6 +37,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -168,8 +170,38 @@ const clock = {
   randomUUID: Crypto.randomUUID,
 };
 
+class MobileRuntimeBucket {
+  readonly entries = new Map<string, RuntimeEntry>();
+  readonly attachRequests = new Map<string, Promise<boolean>>();
+  /** The daemon connection count whose runtimes were last revalidated. */
+  revalidatedConnections = 0;
+  readonly persistTails = new Map<string, Promise<AgentSession>>();
+  readonly persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Advanced on every cache write of new local state, so a save reply that
+   * lands after newer runtime events cannot roll the cache back to the
+   * snapshot it saved. */
+  readonly cacheGenerations = new Map<string, number>();
+  readonly optionChanges = new SessionUpdates();
+  readonly pendingSteers = new Map<string, PendingSubmission[]>();
+  readonly drainingQueues = new Set<string>();
+
+  dispose(): void {
+    for (const entry of this.entries.values()) entry.unsubscribe();
+    this.entries.clear();
+    this.attachRequests.clear();
+    this.persistTails.clear();
+    this.cacheGenerations.clear();
+    this.pendingSteers.clear();
+    this.drainingQueues.clear();
+    for (const timer of this.persistTimers.values()) clearTimeout(timer);
+    this.persistTimers.clear();
+    this.revalidatedConnections = 0;
+  }
+}
+
 export function RuntimeProvider({ children }: { children: ReactNode }) {
   const daemon = useDaemon();
+  const profileScopeKey = daemon.activeProfile?.id ?? 'disconnected';
   const queryClient = useQueryClient();
   const [runtimes, setRuntimes] = useState<Record<string, MobileRuntime | undefined>>({});
   const [subagents, setSubagents] = useState<RuntimeContextValue['subagents']>({});
@@ -178,19 +210,22 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
   const hasRecoveredDisconnectError = daemon.phase === 'connected'
     && Object.values(errors).some(isDaemonDisconnectError);
-  const entries = useRef(new Map<string, RuntimeEntry>());
-  const attachRequests = useRef(new Map<string, Promise<boolean>>());
-  /** The daemon connection count whose runtimes were last revalidated. */
-  const revalidatedConnections = useRef(0);
-  const persistTails = useRef(new Map<string, Promise<AgentSession>>());
-  const persistTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  /** Advanced on every cache write of new local state, so a save reply that
-   * lands after newer runtime events cannot roll the cache back to the
-   * snapshot it saved. */
-  const cacheGenerations = useRef(new Map<string, number>());
-  const optionChanges = useRef(new SessionUpdates())
-  const pendingSteers = useRef(new Map<string, PendingSubmission[]>());
-  const drainingQueues = useRef(new Set<string>());
+  const buckets = useRef(new ServerScopeMap<MobileRuntimeBucket>());
+  const activeBucket = buckets.current.getOrCreate(profileScopeKey, () => new MobileRuntimeBucket());
+  const activeBucketRef = useRef(activeBucket);
+  activeBucketRef.current = activeBucket;
+  const entries = useMemo(() => ({ get current() { return activeBucketRef.current.entries; } }), []);
+  const attachRequests = useMemo(() => ({ get current() { return activeBucketRef.current.attachRequests; } }), []);
+  const revalidatedConnections = useMemo(() => ({
+    get current() { return activeBucketRef.current.revalidatedConnections; },
+    set current(value: number) { activeBucketRef.current.revalidatedConnections = value; },
+  }), []);
+  const persistTails = useMemo(() => ({ get current() { return activeBucketRef.current.persistTails; } }), []);
+  const persistTimers = useMemo(() => ({ get current() { return activeBucketRef.current.persistTimers; } }), []);
+  const cacheGenerations = useMemo(() => ({ get current() { return activeBucketRef.current.cacheGenerations; } }), []);
+  const optionChanges = useMemo(() => ({ get current() { return activeBucketRef.current.optionChanges; } }), []);
+  const pendingSteers = useMemo(() => ({ get current() { return activeBucketRef.current.pendingSteers; } }), []);
+  const drainingQueues = useMemo(() => ({ get current() { return activeBucketRef.current.drainingQueues; } }), []);
   const sendPromptRef = useRef<
     ((
       session: AgentSession,
@@ -258,14 +293,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const client = daemon.client;
     const profileId = daemon.activeProfile?.id;
     if (!client || !profileId) return Promise.reject(new Error('launcher-daemon is disconnected'));
+    const clientGeneration = client.generation;
     const generation = cacheGenerations.current.get(session.id);
     const previous = persistTails.current.get(session.id);
     const operation = (previous ?? Promise.resolve(session))
       .catch(() => session)
       .then(() => persistSession(client, session))
       .then((saved) => {
-        // A late save must never replace newer runtime events.
-        if (cacheGenerations.current.get(session.id) === generation) {
+        // A late save must never replace newer runtime events or cross a reconnect.
+        if (
+          client.generation === clientGeneration &&
+          cacheGenerations.current.get(session.id) === generation
+        ) {
           writeSessionCache(saved);
         }
         return saved;
@@ -704,7 +743,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (daemon.activeProfile) {
           writeProviderProbeCache(
             persistentStorageSync(),
-            daemon.activeProfile.address,
+            daemon.activeProfile.id,
             current.provider,
             settings.provider_binary_overrides?.[current.provider] ?? null,
             probe,
@@ -1197,18 +1236,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setPermissions({});
     setUserInputs({});
     setErrors({});
-    revalidatedConnections.current = 0;
+    const ownedKey = profileScopeKey;
+    const bucket = buckets.current.getOrCreate(ownedKey, () => new MobileRuntimeBucket());
+    bucket.revalidatedConnections = 0;
     return () => {
-      for (const entry of entries.current.values()) entry.unsubscribe();
-      entries.current.clear();
-      attachRequests.current.clear();
-      persistTails.current.clear();
-      pendingSteers.current.clear();
-      drainingQueues.current.clear();
-      for (const timer of persistTimers.current.values()) clearTimeout(timer);
-      persistTimers.current.clear();
+      buckets.current.dispose(ownedKey, (b) => b.dispose());
     };
-  }, [daemon.activeProfile?.id, daemon.client]);
+  }, [profileScopeKey, daemon.client]);
+
+  useEffect(() => () => {
+    buckets.current.disposeAll((bucket) => bucket.dispose());
+  }, []);
 
   return (
     <RuntimeContext.Provider value={{

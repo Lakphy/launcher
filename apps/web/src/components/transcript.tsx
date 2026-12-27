@@ -37,12 +37,13 @@ import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { useDaemon } from '@/lib/daemon-context'
 import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import {
+  activityCacheKey,
   attachmentCacheKey,
   fetchCachedActivityImage,
   fetchCachedAttachmentImage,
   getCachedImageUrl,
 } from '@/lib/image-cache'
-import { backgroundKeyId, toolOutputPage, toolOutputQuery, type BackgroundWorkItem } from '@launcher/client'
+import { backgroundKeyId, hostFileOwner, toolOutputPage, toolOutputQuery, type BackgroundWorkItem } from '@launcher/client'
 import type { TranscriptLinkRoute } from '@/lib/transcript-links'
 import { activeNavigationTurn } from '@/lib/transcript-navigation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
@@ -1240,19 +1241,26 @@ function AttachmentThumb({
 }) {
   const { client } = useDaemon()
   const isImage = attachment.is_image
-  const cacheKey = attachmentCacheKey(scopeKey, attachment)
+  const serverKey = hostFileOwner(client)
+  const cacheKey = attachmentCacheKey(scopeKey, attachment, serverKey)
   const [src, setSrc] = useState<string | null>(() => getCachedImageUrl(cacheKey) ?? null)
 
   useEffect(() => {
-    if (!isImage || !client || src) return
+    if (!isImage || !client) return
+    const cached = getCachedImageUrl(cacheKey)
+    if (cached !== undefined) {
+      setSrc(cached)
+      return
+    }
+    setSrc(null)
     let mounted = true
-    void fetchCachedAttachmentImage(client, attachment, scopeKey).then((url) => {
+    void fetchCachedAttachmentImage(client, attachment, scopeKey, serverKey).then((url) => {
       if (mounted && url) setSrc(url)
     })
     return () => {
       mounted = false
     }
-  }, [isImage, client, attachment, scopeKey, src])
+  }, [isImage, client, attachment, scopeKey, serverKey, cacheKey])
 
   if (isImage && src) {
     return (
@@ -1592,20 +1600,28 @@ function ActivityImage({
   const { client } = useDaemon()
   const needsDaemon =
     url.startsWith('launcher-blob:') || url.startsWith('blob://') || url.startsWith('attachment://')
+  const serverKey = hostFileOwner(client)
+  const cacheKey = activityCacheKey(url, serverKey)
   const [src, setSrc] = useState<string | null>(() =>
-    needsDaemon ? (getCachedImageUrl(`activity:${url}`) ?? null) : null,
+    needsDaemon ? (getCachedImageUrl(cacheKey) ?? null) : null,
   )
 
   useEffect(() => {
-    if (!needsDaemon || !client || src) return
+    if (!needsDaemon || !client) return
+    const cached = getCachedImageUrl(cacheKey)
+    if (cached !== undefined) {
+      setSrc(cached)
+      return
+    }
+    setSrc(null)
     let active = true
-    void fetchCachedActivityImage(client, url).then((resolved) => {
+    void fetchCachedActivityImage(client, url, serverKey).then((resolved) => {
       if (active && resolved) setSrc(resolved)
     })
     return () => {
       active = false
     }
-  }, [needsDaemon, client, url, src])
+  }, [needsDaemon, client, url, serverKey, cacheKey])
 
   if (!needsDaemon) return <WorkspaceImage src={url} alt={alt} preview={onPreview} />
   if (!src) return null

@@ -90,9 +90,9 @@ function providerModelsQuery(
   settings: ReturnType<typeof useDaemonSettings>,
   provider: ProviderKind,
 ) {
-  const address = daemon.activeProfile?.address ?? 'disconnected';
+  const profileKey = daemon.activeProfile?.id ?? 'disconnected';
   const cached = daemon.activeProfile
-    ? readProviderProbeCache(persistentStorageSync(), address, provider)
+    ? readProviderProbeCache(persistentStorageSync(), profileKey, provider)
     : undefined;
   const binaryOverride = settings.data
     ? settings.data.provider_binary_overrides?.[provider] ?? null
@@ -100,7 +100,7 @@ function providerModelsQuery(
   const initial = cached && cached.binaryOverride === binaryOverride ? cached : undefined;
   return {
     queryKey: [
-      ...daemonKeys.provider(daemon.activeProfile?.id ?? 'disconnected', provider),
+      ...daemonKeys.provider(profileKey, provider),
       'models',
       binaryOverride,
     ],
@@ -117,7 +117,7 @@ function providerModelsQuery(
         probeVersion: false,
       });
       if (signal.aborted) return data;
-      writeProviderProbeCache(persistentStorageSync(), address, provider, binaryOverride, data);
+      writeProviderProbeCache(persistentStorageSync(), profileKey, provider, binaryOverride, data);
       return data;
     },
     enabled: daemon.phase === 'connected' &&

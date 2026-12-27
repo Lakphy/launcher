@@ -35,6 +35,7 @@ import {
   upsertProviderSkill,
 } from '@/lib/daemon-api'
 import { useProviderUpdate } from '@/hooks/use-provider-update'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import { useRuntime } from '@/lib/runtime-context'
 import { useI18n } from '@/lib/i18n'
@@ -688,7 +689,7 @@ export function ProviderSettingsPage({
     if (!config) return
     setBusyAction(true)
     try {
-      await queryClient.invalidateQueries({ queryKey: daemonKeys.providers(config.address) })
+      await queryClient.invalidateQueries({ queryKey: daemonKeys.providers(daemonScopeKey(config)) })
       await Promise.all([probeQuery.refetch(), inspectQuery.refetch()])
     } finally {
       setBusyAction(false)
@@ -701,10 +702,11 @@ export function ProviderSettingsPage({
     try {
       const override = settings?.provider_binary_overrides?.[provider] ?? null
       const fresh = await refreshProviderModels(client, provider, override)
-      queryClient.setQueryData(daemonKeys.provider(config.address, provider, override), fresh)
+      const scopeKey = daemonScopeKey(config)
+      queryClient.setQueryData(daemonKeys.provider(scopeKey, provider, override), fresh)
       writeProviderProbeCache(
         browserProviderProbeStorage(),
-        config.address,
+        scopeKey,
         provider,
         override,
         fresh,

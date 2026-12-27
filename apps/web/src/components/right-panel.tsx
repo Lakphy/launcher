@@ -53,6 +53,7 @@ import {
   readWorkspaceTextFile,
   writeWorkspaceTextFile,
 } from '@/lib/daemon-api'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import { repositoryLabel, reviewDiscardScope, reviewFiles, reviewRepository, syncFailure } from '@/lib/git-review'
 import { backgroundStatusKey, useI18n } from '@/lib/i18n'
@@ -544,7 +545,7 @@ export function RightPanel({
   const { client, config, connectionCount, phase } = useDaemon()
   const [adding, setAdding] = useState(false)
   const sessions = useQuery({
-    queryKey: ['daemon', config?.address, 'terminal-list', cwd, connectionCount],
+    queryKey: ['daemon', daemonScopeKey(config), 'terminal-list', cwd, connectionCount],
     enabled: adding && active && !!client && supportsTerminalSessions(client),
     queryFn: () => listTerminals(client!, cwd),
     retry: false,
@@ -860,11 +861,11 @@ export function RightPanel({
         ) : activeTab.kind === 'subagentHistory' && active ? (
           phase === 'connected' && client && supportsSubagentHistory(client) ? (
             <SubagentHistory
-              key={JSON.stringify([activeTab.sessionId, config?.address, connectionCount])}
+              key={JSON.stringify([activeTab.sessionId, daemonScopeKey(config), connectionCount])}
               client={client}
               sessionId={activeTab.sessionId}
               backgroundWork={backgroundWork}
-              scope={[config?.address ?? '', connectionCount]}
+              scope={[daemonScopeKey(config), connectionCount]}
             />
           ) : (
             <div role="status" {...stylex.props(styles.emptyCenter)}>
@@ -907,6 +908,7 @@ export function RightPanel({
               >
                 <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('terminal.starting')}</div>}>
                   <LazyTerminalSurface
+                    client={client}
                     target={tab.target}
                     onHostLink={onHostLink}
                     visible={isTerminalVisible}
@@ -1041,8 +1043,9 @@ function FilesSurface({
 
   const owner = hostFileOwner(client)
   const scope = hostReadScope(client)
+  const scopeKey = daemonScopeKey(config)
   const treeQuery = useQuery({
-    queryKey: [...daemonKeys.workspaceTree(config?.address ?? 'disconnected', cwd, expanded), ...scope],
+    queryKey: [...daemonKeys.workspaceTree(scopeKey, cwd, expanded), ...scope],
     queryFn: () => listWorkspaceTree(client!, cwd, expanded),
     enabled: Boolean(active && client && config && cwd),
   })
@@ -1051,7 +1054,7 @@ function FilesSurface({
   const raster = !localEdit && isHostImagePath(selectedPath)
   const fileQuery = useQuery({
     queryKey: [...daemonKeys.workspaceFile(
-      config?.address ?? 'disconnected',
+      scopeKey,
       cwd,
       selectedPath ?? '',
     ), ...scope],
@@ -1136,9 +1139,9 @@ function FilesSurface({
       const version = await saveHostTextAs(client, cwd, next, content, async () =>
         current() && await askConfirm(t('files.confirm_replace', { path: next })) && current())
       if (!version) return
-      await queryClient.invalidateQueries({ queryKey: daemonKeys.workspaceFile(config.address, cwd, next) })
-      void queryClient.invalidateQueries({ queryKey: ['daemon', config.address, 'workspace-tree', cwd] })
-      void invalidateGitQueries(queryClient, config.address, cwd)
+      await queryClient.invalidateQueries({ queryKey: daemonKeys.workspaceFile(scopeKey, cwd, next) })
+      void queryClient.invalidateQueries({ queryKey: ['daemon', scopeKey, 'workspace-tree', cwd] })
+      void invalidateGitQueries(queryClient, scopeKey, cwd)
       toast.success(t('files.copy_saved'))
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error))
@@ -1151,7 +1154,7 @@ function FilesSurface({
     if (!client || !config || !selectedPath || !localEdit || !dirty || saving || changedOnDisk || readOnly || fileQuery.isError) return
     const generation = client.generation
     updateEdit(selectedPath, { ...localEdit, save: 'saving' })
-    const queryKey = [...daemonKeys.workspaceFile(config.address, cwd, selectedPath), ...hostReadScope(client)]
+    const queryKey = [...daemonKeys.workspaceFile(scopeKey, cwd, selectedPath), ...hostReadScope(client)]
     try {
       const version = await writeWorkspaceTextFile(client, cwd, selectedPath, content, localEdit.version)
       // A focus refresh may still be returning the pre-save bytes.
@@ -1160,7 +1163,7 @@ function FilesSurface({
       queryClient.setQueryData(queryKey, { content, version })
       void draft?.saved(content, version)
       updateEdit(selectedPath, null, { edit: localEdit, version })
-      void invalidateGitQueries(queryClient, config.address, cwd)
+      void invalidateGitQueries(queryClient, scopeKey, cwd)
       toast.success(t('files.saved'))
     } catch (cause) {
       updateEdit(selectedPath, null, { edit: localEdit, version: null })
@@ -1592,7 +1595,7 @@ function DiffSurface({
 }) {
   const { t } = useI18n()
   const { client, config, phase } = useDaemon()
-  const address = config?.address ?? 'disconnected'
+  const address = daemonScopeKey(config)
   const connected = Boolean(active && client && config && cwd && phase === 'connected')
   const queryClient = useQueryClient()
   const repos = useWorkspaceRepositories(cwd, connected)

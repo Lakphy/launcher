@@ -83,7 +83,9 @@ export interface LauncherClientOptions {
   webLogin?: WebLogin;
   clientId?: string;
   instanceId?: string;
+  storeId?: string;
   onInstanceId?: (id: string) => void;
+  onStoreId?: (id: string) => void;
   onRecoveredSession?: (session: AgentSession) => void;
   /** Opt-in local transport diagnostics. No payload, peer text or address. */
   onDiagnostic?: (event: ClientDiagnostic) => void;
@@ -191,7 +193,10 @@ export class LauncherClient {
   private state: LauncherConnectionState = "disconnected";
   private pending = new Map<string, PendingRequest>();
   private transfers?: TransferLane;
-  private transferTarget?: { epoch: string; instanceId?: string };
+  private expectedStoreId?: string;
+  private readonly onStoreId?: (id: string) => void;
+  private transferTarget?: { epoch: string; instanceId?: string; storeId?: string };
+  private recoverTimers = new Set<ReturnType<typeof setTimeout>>();
   private subscriptions = new Map<string, Map<EventListener, RecoveryListener | undefined>>();
   private pendingEvents = new Map<string, SequencedEvent[]>();
   private taskStateListeners = new Set<(revision: number, sessionIds?: string[]) => void>();
@@ -211,6 +216,8 @@ export class LauncherClient {
   constructor(options: LauncherClientOptions) {
     this.address = options.address;
     this.token = options.token;
+    this.expectedStoreId = options.storeId;
+    this.onStoreId = options.onStoreId;
     this.onRecoveredSession = options.onRecoveredSession;
     this.webLogin = options.webLogin;
     this.requestTimeoutMs = options.requestTimeoutMs;
@@ -401,6 +408,7 @@ export class LauncherClient {
           supportsProviderReceipts: true,
           supportsDaemonRuntime: true,
           expectedInstanceId: this.service.expectedInstanceId,
+          expectedStoreId: this.expectedStoreId,
           transferOnly: this.transferTarget ? true : undefined,
         };
         // Preserve the v9 handshake whenever it fits, even above one page.
@@ -451,7 +459,14 @@ export class LauncherClient {
               return;
             }
             const instance = message.instanceId;
+            const store = message.storeId;
+            if (store != null && (typeof store !== "string" || !store.trim() || store === "00000000-0000-0000-0000-000000000000")) {
+              failHandshake(new LauncherConnectionError("handshake", "Invalid daemon store identity"));
+              socket.close(4002, "invalid store identity");
+              return;
+            }
             if (this.transferTarget && (instance !== this.transferTarget.instanceId ||
+                store !== this.transferTarget.storeId ||
                 message.epoch !== this.transferTarget.epoch || !Array.isArray(message.capabilities) ||
                 !message.capabilities.includes("dedicatedTransfers"))) {
               failHandshake(new LauncherConnectionError("handshake", "Transfer endpoint changed"));
@@ -462,6 +477,15 @@ export class LauncherClient {
               failHandshake(new LauncherConnectionError("handshake", "The remote service identity has changed"));
               socket.close(4002, "instance mismatch");
               return;
+            }
+            if (this.expectedStoreId && store !== this.expectedStoreId) {
+              failHandshake(new LauncherConnectionError("handshake", "The remote store identity has changed"));
+              socket.close(4002, "store mismatch");
+              return;
+            }
+            if (!this.expectedStoreId && typeof store === "string") {
+              this.expectedStoreId = store;
+              this.onStoreId?.(store);
             }
             if (!instance && expectedEpoch && message.epoch && expectedEpoch !== message.epoch) {
               // Older managers do not echo the identity. A restart between
@@ -664,11 +688,11 @@ export class LauncherClient {
     if (!this.transfers) {
       const client = new LauncherClient({
         address: this.address, token: this.token, webLogin: this.webLogin,
-        clientId: this.clientId, instanceId: info.instanceId,
+        clientId: this.clientId, instanceId: info.instanceId, storeId: info.storeId,
         connectTimeoutMs: this.connectTimeoutMs, webSocketFactory: this.socketFactory,
         randomUUID: this.randomUUID, now: this.now,
       });
-      client.transferTarget = { instanceId: info.instanceId, epoch: info.epoch };
+      client.transferTarget = { instanceId: info.instanceId, storeId: info.storeId, epoch: info.epoch };
       client.report = this.report;
       client.subscribeConnectionState(state => {
         if (state === "disconnected" && this.transfers?.client === client && !this.transfers.queue.length)
@@ -849,6 +873,8 @@ export class LauncherClient {
 
   /** Closes only this client connection; it never stops a remotely managed daemon. */
   disconnect(): void {
+    for (const timer of this.recoverTimers) clearTimeout(timer);
+    this.recoverTimers.clear();
     this.rejectConnect?.(new LauncherConnectionError("aborted", "Launcher client disconnected"));
     ++this.connectionGeneration;
     const socket = this.socket;
@@ -971,12 +997,14 @@ export class LauncherClient {
           }
         } catch {
           if (this.connected && generation === this.connectionGeneration) {
-            setTimeout(() => {
+            const timer = setTimeout(() => {
+              this.recoverTimers.delete(timer);
               if (this.connected && generation === this.connectionGeneration && this.awaitingSnapshot.has(id)) {
                 this.recoverQueue.add(id);
                 void this.recoverSessions();
               }
             }, 3000);
+            this.recoverTimers.add(timer);
           }
         }
       }
@@ -1169,6 +1197,7 @@ function daemonInfo(hello: Extract<ServerMessage, { type: "hello" }>): DaemonInf
   return {
     protocolVersion: hello.protocolVersion,
     ...("instanceId" in hello && typeof hello.instanceId === "string" ? {instanceId: hello.instanceId} : {}),
+    ...("storeId" in hello && typeof hello.storeId === "string" && hello.storeId.trim() ? {storeId: hello.storeId} : {}),
     daemonVersion: hello.daemonVersion,
     releaseVersion: text(hello.releaseVersion),
     buildId: text(hello.buildId),
@@ -1198,6 +1227,8 @@ function subscriptionKey(sessionId: string, runtimeId: string): string {
 function rejectionError(message: string): LauncherConnectionError {
   if (message === "instance mismatch")
     return new LauncherConnectionError("handshake", "The remote service identity has changed");
+  if (message === "store mismatch")
+    return new LauncherConnectionError("handshake", "The remote store identity has changed");
   if (message === "maintenance in progress")
     return new LauncherConnectionError("unreachable", "Service update in progress");
   const kind = /^protocol \d+ is unsupported/.test(message) ? "protocol" : "rejected";

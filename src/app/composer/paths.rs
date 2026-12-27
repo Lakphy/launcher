@@ -12,10 +12,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// Bound simultaneous file walks and transfer sockets during a bulk paste.
-// Waiting here yields the background executor instead of tying up a thread.
-static TRANSFER_SLOTS: smol::lock::Semaphore = smol::lock::Semaphore::new(4);
-
 pub(super) enum Source {
     Device(PathBuf),
     Host(PathBuf),
@@ -420,6 +416,7 @@ impl Launcher {
             .unwrap_or("download")
             .to_owned();
         let origin = self.server.applied_connection();
+        let slots = self.server.transfer_slots.clone();
         let picker = cx.prompt_for_new_path(Path::new(""), Some(&name));
         cx.spawn(async move |this, cx| {
             let destination = match picker.await {
@@ -451,7 +448,7 @@ impl Launcher {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _slot = TRANSFER_SLOTS.acquire().await;
+                    let _slot = slots.acquire().await;
                     ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
                     let lane = origin.client.transfer_connection()?;
                     receive(|op| request(&lane, op), path, destination, &cancelled)
@@ -505,6 +502,7 @@ impl Launcher {
             input.insert_pending_path(id.clone(), name.clone(), cx)
         });
         let supervisor = self.server.daemon.clone();
+        let slots = self.server.transfer_slots.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.server.note_write();
         self.server
@@ -514,7 +512,7 @@ impl Launcher {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _slot = TRANSFER_SLOTS.acquire().await;
+                    let _slot = slots.acquire().await;
                     ensure!(!cancelled.load(Ordering::Relaxed), "upload cancelled");
                     ensure!(
                         client.same_connection(&supervisor.client()),

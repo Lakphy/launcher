@@ -593,6 +593,7 @@ impl Launcher {
             self.repository_card.activity_refresh = None;
             self.branch_picker_target = None;
             self.command_palette_host_changed(cx);
+            self.quota_page.reset_for_reconnect();
             self.refresh_provider_detection(None);
             self.request_computer_permissions(false, cx);
             self.provider_page.invalidate_inspections();
@@ -3558,9 +3559,11 @@ impl Launcher {
         let mut persisted_state_changed = false;
         let mut force_save = false;
         let mut selected_changed = false;
-        // Bound catch-up after a burst. Always service at least one batch per
-        // runtime, even if another runtime consumed the whole frame budget.
-        let deadline = Instant::now() + Duration::from_millis(6);
+        // Bound catch-up after a burst using the app-wide frame budget shared
+        // across connected servers. Always service at least one batch per
+        // runtime, even if another server consumed the frame budget.
+        let drain_started = Instant::now();
+        let deadline = Desktop::pump_deadline(drain_started, cx);
         for session_id in session_ids {
             let Some(mut runtime) = self.server.runtimes.remove(&session_id) else {
                 continue;
@@ -3684,6 +3687,7 @@ impl Launcher {
         }
 
         timer.stage("driver_batch");
+        Desktop::record_pump_work(drain_started.elapsed(), cx);
         if !self.server.pending_queue_drains.is_empty() {
             let drains = std::mem::take(&mut self.server.pending_queue_drains);
             for session_id in drains {

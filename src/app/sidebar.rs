@@ -1691,6 +1691,7 @@ impl Launcher {
             offset_in_item: Pixels::ZERO,
         });
         self.save_device_preferences();
+        Desktop::broadcast_device_change(self.server.key(), registry::DeviceChange::Sidebar, cx);
         cx.notify();
     }
 
@@ -1705,6 +1706,7 @@ impl Launcher {
             offset_in_item: Pixels::ZERO,
         });
         self.save_device_preferences();
+        Desktop::broadcast_device_change(self.server.key(), registry::DeviceChange::Sidebar, cx);
         cx.notify();
     }
 

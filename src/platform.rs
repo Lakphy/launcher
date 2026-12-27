@@ -288,8 +288,9 @@ pub fn hide_window(window: &mut Window) {
 
 #[cfg(target_os = "macos")]
 thread_local! {
-    static SHELL_TINT_VIEW: std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSView>>> =
-        const { std::cell::RefCell::new(None) };
+    static SHELL_TINT_VIEWS: std::cell::RefCell<
+        std::collections::HashMap<usize, objc2::rc::Retained<objc2_app_kit::NSView>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 pub fn start_window_move(window: &Window) {
@@ -373,8 +374,12 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
         let (gray, alpha) = if dark { (0.16, 0.80) } else { (0.97, 0.82) };
         let tint = NSColor::colorWithSRGBRed_green_blue_alpha(gray, gray, gray, alpha);
 
-        SHELL_TINT_VIEW.with_borrow_mut(|slot| {
-            let needs_new_view = slot.as_ref().is_none_or(|tint_view| {
+        SHELL_TINT_VIEWS.with_borrow_mut(|views| {
+            // Release tint views whose owning NSWindow has already closed.
+            views.retain(|_, tint_view| tint_view.window().is_some());
+            let window_key =
+                std::ptr::from_ref::<objc2_app_kit::NSWindow>(native_window.as_ref()) as usize;
+            let needs_new_view = views.get(&window_key).is_none_or(|tint_view| {
                 tint_view
                     .window()
                     .as_deref()
@@ -398,10 +403,10 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
                     NSWindowOrderingMode::Below,
                     Some(view),
                 );
-                *slot = Some(tint_view);
+                views.insert(window_key, tint_view);
             }
 
-            if let Some(layer) = slot.as_ref().and_then(|tint_view| tint_view.layer()) {
+            if let Some(layer) = views.get(&window_key).and_then(|tint_view| tint_view.layer()) {
                 layer.setBackgroundColor(Some(&tint.CGColor()));
             }
         });

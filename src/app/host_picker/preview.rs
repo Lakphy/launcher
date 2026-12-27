@@ -12,10 +12,6 @@ const MAX_TEXT: u64 = 64 * 1024;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const THUMBNAIL_EDGE: u32 = 1280;
 
-// Dropping a picker cancels its async task, but a synchronous socket read or
-// decode can already be underway. Keep its permit until that work finishes.
-static PREVIEW_SLOTS: smol::lock::Semaphore = smol::lock::Semaphore::new(2);
-
 enum Content<I> {
     Picture(I, SharedString),
     Text(SharedString),
@@ -217,6 +213,7 @@ impl Launcher {
         let path = item.entry.absolute_path.clone();
         let request = Uuid::new_v4();
         let client = WorkspaceClient::new(picker.source.client.clone());
+        let slots = self.server.preview_slots.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
@@ -230,7 +227,7 @@ impl Launcher {
             let (info, content) = cx
                 .background_executor()
                 .spawn(async move {
-                    let _permit = PREVIEW_SLOTS.acquire().await;
+                    let _permit = slots.acquire().await;
                     let info = client.request(inspect).ok().and_then(Info::from_reply);
                     let content = operation.and_then(|op| match client.request(op).ok()? {
                         WorkspaceResult::Resource {

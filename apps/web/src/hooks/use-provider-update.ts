@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@ui-sdk/react/toast'
 import { useSyncExternalStore } from 'react'
 import { providerMeta } from '@/components/launcher-icon'
+import { daemonScopeKey } from '@/lib/connection'
 import { daemonKeys, updateProviderClient } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
@@ -72,12 +73,13 @@ export function useProviderUpdate(
       // A version probe has only the fallback model list. Keep the live
       // catalog when an installation did not complete.
       const data = failure ? { ...probe, version: fresh.version, installed: fresh.installed, path: fresh.path } : fresh
-      const key = daemonKeys.provider(config.address, provider, override)
+      const scopeKey = daemonScopeKey(config)
+      const key = daemonKeys.provider(scopeKey, provider, override)
       // A catalog scan that started during installation may still report
       // the previous version, even after the installer has verified the new one.
       await cache.cancelQueries({ queryKey: key, exact: true })
       cache.setQueryData(key, data)
-      writeProviderProbeCache(browserProviderProbeStorage(), config.address, provider, override, data)
+      writeProviderProbeCache(browserProviderProbeStorage(), scopeKey, provider, override, data)
       const name = providerMeta(provider).shortName
       const version = fresh.version ? 'v' + fresh.version : t('models.version_unknown')
       if (failure?.type === 'cancelled') toast(t('models.update_cancelled', { provider: name, version }))

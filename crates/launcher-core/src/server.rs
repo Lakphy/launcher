@@ -1457,14 +1457,22 @@ fn handle_connection(
     failure.operation = Some("resume");
     let identity = options.identity.as_ref();
     let instance_id = identity.and_then(|info| info.instance_id);
-    if (expected_instance_id.is_some() && expected_instance_id != instance_id)
-        || (expected_store_id.is_some() && expected_store_id != hub.store_id)
-    {
+    if expected_instance_id.is_some() && expected_instance_id != instance_id {
         Diagnostic::new("connection.instance_mismatch").warn();
         write_json(
             &mut socket,
             &ServerMessage::Rejected {
                 message: "instance mismatch".into(),
+            },
+        )?;
+        return Ok(());
+    }
+    if expected_store_id.is_some() && expected_store_id != hub.store_id {
+        Diagnostic::new("connection.store_mismatch").warn();
+        write_json(
+            &mut socket,
+            &ServerMessage::Rejected {
+                message: "store mismatch".into(),
             },
         )?;
         return Ok(());
@@ -1584,8 +1592,11 @@ fn handle_connection(
     outgoing.chunks = supports_chunks == Some(true);
     outgoing.provider_receipts = supports_provider_receipts == Some(true);
     outgoing.daemon_runtime = supports_daemon_runtime == Some(true);
+    let remote_peer = tcp
+        .peer_addr()
+        .is_ok_and(|address| !address.ip().is_loopback());
     let mut connection = Connection::new(socket, tcp, outgoing_rx)?;
-    if instance_id.is_some() {
+    if instance_id.is_some() || remote_peer {
         connection = connection.with_heartbeat(Duration::from_secs(30));
     }
     let subscription = if transfer.is_some() {

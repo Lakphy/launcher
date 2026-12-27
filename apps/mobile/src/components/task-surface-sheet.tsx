@@ -11,6 +11,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   canStopBackgroundWork,
   firstSubagentPage,
+  hostFileOwner,
   hostReadScope,
   resolveHostFile,
   subagentHistoryQuery,
@@ -498,7 +499,15 @@ function TerminalPicker({ root }: { root: string }) {
     return () => { active = false };
   }, [client, phase, root, target]);
 
-  if (target) return <TerminalConsole target={target} />;
+  if (target && client) {
+    return (
+      <TerminalConsole
+        key={`${hostFileOwner(client)}:${target.terminalId}`}
+        client={client}
+        target={target}
+      />
+    );
+  }
   if (phase !== "connected" || (!shells && !error)) return <LoadingMessage />;
   return (
     <View style={styles.fill}>
@@ -533,8 +542,13 @@ function TerminalPicker({ root }: { root: string }) {
   );
 }
 
-function TerminalConsole({ target }: { target: TerminalTarget }) {
-  const { client } = useDaemon();
+function TerminalConsole({
+  client,
+  target,
+}: {
+  client: LauncherClient;
+  target: TerminalTarget;
+}) {
   const theme = useTheme();
   const colorScheme = useColorScheme();
   const terminal = useRef<TerminalViewRef>(null);

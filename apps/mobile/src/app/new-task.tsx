@@ -164,17 +164,17 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   const restoredFor = useRef<string | null>(null);
   const preferencesRef = useRef<ComposerPreferences | null>(null);
   useEffect(() => {
-    const address = daemon.activeProfile?.address;
-    if (!address || restoredFor.current === address) return;
-    restoredFor.current = address;
+    const profileKey = daemon.activeProfile?.id;
+    if (!profileKey || restoredFor.current === profileKey) return;
+    restoredFor.current = profileKey;
     preferencesRef.current = null;
     setRestoredAddress(null);
     void (async () => {
       const [prefs, extras] = await Promise.all([
-        loadComposerPreferences(address),
-        loadNewTaskExtras(address),
+        loadComposerPreferences(profileKey),
+        loadNewTaskExtras(profileKey),
       ]);
-      if (restoredFor.current !== address) return;
+      if (restoredFor.current !== profileKey) return;
       setRuntimeMode(extras.runtimeMode);
       setWorktree(extras.isolated && extras.projectId
         ? { projectId: extras.projectId, baseBranch: null }
@@ -186,20 +186,20 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
       setServiceTier(prefs.lastServiceTier);
       setContextWindow(prefs.lastContextWindow);
       preferencesRef.current = prefs;
-      setRestoredAddress(address);
+      setRestoredAddress(profileKey);
     })().catch(() => {
       // Unavailable device storage must not prevent starting a local task.
-      if (restoredFor.current === address) setRestoredAddress(address);
+      if (restoredFor.current === profileKey) setRestoredAddress(profileKey);
     });
-  }, [daemon.activeProfile?.address]);
+  }, [daemon.activeProfile?.id]);
 
   // Unlike the web SPA, this screen unmounts between visits, so every choice
   // persists as it is made — not only when a task is created.
   useEffect(() => {
-    const address = daemon.activeProfile?.address;
-    if (!address || restoredAddress !== address) return;
+    const profileKey = daemon.activeProfile?.id;
+    if (!profileKey || restoredAddress !== profileKey) return;
     const timer = setTimeout(() => {
-      void loadComposerPreferences(address).then((stored) => {
+      void loadComposerPreferences(profileKey).then((stored) => {
         const prefs = preferencesRef.current ?? stored;
         let next: ComposerPreferences = {
           ...prefs,
@@ -219,11 +219,11 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
           });
         }
         preferencesRef.current = next;
-        return saveComposerPreferences(address, next);
+        return saveComposerPreferences(profileKey, next);
       }).catch(() => {});
       // Do not overwrite a restored workspace while the project list is loading.
       if (selectedProject) {
-        void saveNewTaskExtras(address, {
+        void saveNewTaskExtras(profileKey, {
           runtimeMode,
           isolated,
           projectId: selectedProject.id,
@@ -233,7 +233,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
     return () => clearTimeout(timer);
   }, [
     contextWindow,
-    daemon.activeProfile?.address,
+    daemon.activeProfile?.id,
     isolated,
     model,
     provider,
@@ -339,9 +339,9 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         paths.doc.attachments,
       );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      const address = daemon.activeProfile?.address;
-      if (address) {
-        void loadComposerPreferences(address).then((stored) => {
+      const profileKey = daemon.activeProfile?.id;
+      if (profileKey) {
+        void loadComposerPreferences(profileKey).then((stored) => {
           const prefs = preferencesRef.current ?? stored;
           let next = rememberComposerSession(prefs, session);
           if (!session.model) {
@@ -355,9 +355,9 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
             };
           }
           preferencesRef.current = next;
-          return saveComposerPreferences(address, next);
+          return saveComposerPreferences(profileKey, next);
         }).catch(() => {});
-        void saveNewTaskExtras(address, {
+        void saveNewTaskExtras(profileKey, {
           runtimeMode,
           isolated,
           projectId: selectedProject.id,

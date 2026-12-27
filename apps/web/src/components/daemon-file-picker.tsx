@@ -3,6 +3,7 @@ import { browseHostDirectory, hostFileOwner } from '@launcher/client'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { useMemo, useRef, useState } from 'react'
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
+import { daemonScopeKey } from '@/lib/connection'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
@@ -144,10 +145,11 @@ interface PickerProps {
 
 export function DaemonFilePicker(props: PickerProps) {
   const { client, config, connectionCount } = useDaemon()
+  const scopeKey = daemonScopeKey(config)
   // Start with the new workspace before the first request on a replacement
   // connection. An effect would first submit the previous host's directory.
   const scope = JSON.stringify([
-    config?.address, hostFileOwner(client), connectionCount, client?.generation, props.mode, props.workspacePath,
+    scopeKey, hostFileOwner(client), connectionCount, client?.generation, props.mode, props.workspacePath,
   ])
   return (
     <ModalDialog open={props.open} onOpenChange={props.onOpenChange} size="xl" xstyle={styles.dialog}>
@@ -175,7 +177,7 @@ function PickerContents({ open, onOpenChange, mode, workspacePath, onSelect }: P
   const generation = client?.generation
   const owner = hostFileOwner(client)
   const pages = useInfiniteQuery({
-    queryKey: ['daemon', config?.address, 'directory-page', owner, connectionCount, generation, path, mode, filter, hidden],
+    queryKey: ['daemon', daemonScopeKey(config), 'directory-page', owner, connectionCount, generation, path, mode, filter, hidden],
     queryFn: ({ pageParam }) => browseHostDirectory(client!, path, filter, hidden, mode === 'directory', pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,

@@ -13,7 +13,12 @@ import {
 import { AppState, Platform } from "react-native";
 
 import { daemonKeys } from "./daemon-api";
-import { hydratePersistentStorage } from "./composer-preferences-store";
+import { clearProviderProbeCache } from "@launcher/client/provider-probe-cache";
+import {
+  clearComposerPreferencesFor,
+  hydratePersistentStorage,
+  persistentStorageSync,
+} from "./composer-preferences-store";
 import { DaemonLink, type DaemonOutage } from "./daemon-link";
 import {
   normalizeDaemonProfile,
@@ -118,6 +123,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const generation = useRef(0);
   const bootstrapped = useRef(false);
   const unsubscribeLink = useRef<(() => void) | null>(null);
+  const unsubscribeService = useRef<(() => void) | null>(null);
   const unsubscribeTaskState = useRef<(() => void) | null>(null);
   const unsubscribeProviderConfig = useRef<(() => void) | null>(null);
   const unsubscribeSettings = useRef<(() => void) | null>(null);
@@ -137,6 +143,8 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const closeCurrentLink = useCallback((updateReactState = true) => {
     unsubscribeLink.current?.();
     unsubscribeLink.current = null;
+    unsubscribeService.current?.();
+    unsubscribeService.current = null;
     unsubscribeTaskState.current?.();
     unsubscribeTaskState.current = null;
     unsubscribeProviderConfig.current?.();
@@ -230,6 +238,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         address: profile.address,
         token,
         instanceId: profile.instanceId,
+        storeId: profile.storeId,
         onRecoveredSession: (session) => {
           if (generation.current !== attempt) return;
           const key = daemonKeys.session(profile.id, session.id);
@@ -240,6 +249,12 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
           if (generation.current !== attempt) return;
           const updated = profilesRef.current.map((item) =>
             item.id === profile.id && item.address === profile.address ? { ...item, instanceId } : item);
+          void commitProfiles(updated).catch(() => {});
+        },
+        onStoreId: (storeId) => {
+          if (generation.current !== attempt) return;
+          const updated = profilesRef.current.map((item) =>
+            item.id === profile.id && item.address === profile.address ? { ...item, storeId } : item);
           void commitProfiles(updated).catch(() => {});
         },
         randomUUID: Crypto.randomUUID,
@@ -272,7 +287,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
           noteConnected(profile.id, snapshot.connections);
         }
       });
-      next.service.subscribe(() => {
+      unsubscribeService.current = next.service.subscribe(() => {
         if (generation.current !== attempt) return;
         link.setActive(!next.service.snapshot().paused && inForeground(AppState.currentState));
       });
@@ -468,6 +483,8 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         throw cause;
       }
       queryClient.removeQueries({ queryKey: ["daemon", id] });
+      clearProviderProbeCache(persistentStorageSync(), id);
+      clearComposerPreferencesFor(id);
       if (activeProfileIdRef.current !== id) return;
 
       ++generation.current;

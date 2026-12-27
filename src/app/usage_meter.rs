@@ -96,7 +96,8 @@ impl Launcher {
             .provider_binary_overrides
             .get(&provider)
             .cloned();
-        let daemon = self.server.daemon.client();
+        let origin = self.server.applied_connection();
+        let daemon = origin.client.clone();
         cx.background_executor()
             .spawn(async move {
                 let result = match daemon.request(
@@ -117,6 +118,7 @@ impl Launcher {
                 };
                 if tx
                     .send((
+                        origin,
                         provider,
                         request_id,
                         result.map_err(|error| format!("{error:#}")),
@@ -167,8 +169,12 @@ impl Launcher {
     pub(super) fn drain_plan_usage_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         let mut reload_chart = false;
-        while let Ok((provider, request_id, result)) = self.server.plan_usage_events.try_recv() {
-            if self.server.plan_usage_pending.get(&provider) != Some(&request_id) {
+        while let Ok((origin, provider, request_id, result)) =
+            self.server.plan_usage_events.try_recv()
+        {
+            if !self.server.accepts(&origin)
+                || self.server.plan_usage_pending.get(&provider) != Some(&request_id)
+            {
                 continue;
             }
             self.server.plan_usage_pending.remove(&provider);

@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'vitest'
-import { normalizeDaemonAddress, validateConnectionConfig } from './connection'
+import {
+  daemonScopeKey,
+  normalizeDaemonAddress,
+  validateConnectionConfig,
+} from './connection'
 
 describe('normalizeDaemonAddress', () => {
   test('normalizes host, HTTP, and daemon paths', () => {
@@ -35,5 +39,19 @@ describe('normalizeDaemonAddress', () => {
       token: 'secret',
       remember: false,
     })
+  })
+
+  test('preserves serverKey and uses it ahead of address for daemonScopeKey', () => {
+    const withKey = validateConnectionConfig({
+      address: 'launcher.example',
+      token: 'secret',
+      serverKey: 'srv-alpha',
+    })
+    expect(withKey.serverKey).toBe('srv-alpha')
+    expect(daemonScopeKey(withKey)).toBe('srv-alpha')
+    expect(daemonScopeKey({ address: 'wss://launcher.example' })).toBe(
+      'wss://launcher.example',
+    )
+    expect(daemonScopeKey(null)).toBe('disconnected')
   })
 })

@@ -493,6 +493,7 @@ enum SettingsUpdate {
 
 struct SupervisorInner {
     executable: Option<PathBuf>,
+    profile: Option<RemoteProfile>,
     target: Mutex<DaemonTarget>,
     exposure: Mutex<Option<DaemonExposureSettings>>,
     restart: Mutex<()>,
@@ -596,11 +597,23 @@ impl DaemonTarget {
     }
 }
 
+struct ShutdownGuard(Arc<SupervisorInner>);
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+        if let Some(thread) = self.0.retry.lock().as_ref() {
+            thread.unpark();
+        }
+    }
+}
+
 /// Owns the current daemon and, in development, swaps it after a successful
 /// rebuild without requiring the desktop process to relaunch.
 #[derive(Clone)]
 pub struct DaemonSupervisor {
     inner: Arc<SupervisorInner>,
+    _shutdown: Arc<ShutdownGuard>,
 }
 
 impl DaemonSupervisor {
@@ -624,6 +637,7 @@ impl DaemonSupervisor {
         let supervisor = Self::from_target(
             DaemonTarget::Local(process),
             Some(executable.to_owned()),
+            None,
             Some(exposure),
             settings,
         )?;
@@ -726,6 +740,7 @@ impl DaemonSupervisor {
                 token,
             },
             None,
+            profile.clone(),
             None,
             settings,
         )?;
@@ -740,6 +755,7 @@ impl DaemonSupervisor {
     fn from_target(
         target: DaemonTarget,
         executable: Option<PathBuf>,
+        profile: Option<RemoteProfile>,
         exposure: Option<DaemonExposureSettings>,
         settings: DaemonSettings,
     ) -> anyhow::Result<Self> {
@@ -747,6 +763,7 @@ impl DaemonSupervisor {
         let persisted = Some(settings.clone());
         let inner = Arc::new(SupervisorInner {
             executable,
+            profile,
             target: Mutex::new(target),
             exposure: Mutex::new(exposure),
             restart: Mutex::new(()),
@@ -766,7 +783,11 @@ impl DaemonSupervisor {
             .name("launcher-daemon-settings".into())
             .spawn(move || persist_settings(weak_inner, settings_update_rx))
             .context("could not start launcher-daemon settings writer")?;
-        Ok(Self { inner })
+        let shutdown = Arc::new(ShutdownGuard(inner.clone()));
+        Ok(Self {
+            inner,
+            _shutdown: shutdown,
+        })
     }
 
     pub fn client(&self) -> DaemonClient {
@@ -835,6 +856,57 @@ impl DaemonSupervisor {
 
     pub fn is_remote(&self) -> bool {
         self.inner.executable.is_none()
+    }
+
+    /// True only when this supervisor owns and spawns a bundled local child.
+    pub fn is_desktop_child(&self) -> bool {
+        self.inner.executable.is_some()
+    }
+
+    /// True when connected to (or pinned to) a managed host service.
+    pub fn is_managed(&self) -> bool {
+        match &*self.inner.target.lock() {
+            DaemonTarget::Remote {
+                client, instance, ..
+            } => {
+                client.daemon_info().installation_kind
+                    == Some(launcher_protocol::InstallationKind::Managed)
+                    || matches!(instance, ManagedInstance::Verified(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// Replace the cached bearer token (e.g. after `rotateToken`) without
+    /// rebuilding the supervisor, and wake reconnection if auth had failed.
+    pub fn update_token(&self, new_token: String) -> anyhow::Result<()> {
+        anyhow::ensure!(!new_token.trim().is_empty(), "empty daemon token");
+        let mut target = self.inner.target.lock();
+        let DaemonTarget::Remote { token, .. } = &mut *target else {
+            bail!("local child supervisor does not accept external token updates");
+        };
+        *token = new_token;
+        drop(target);
+        let mut failure = self.inner.failure.lock();
+        if *failure == Some(ProbeError::Authentication) {
+            *failure = None;
+        }
+        drop(failure);
+        if let Some(thread) = self.inner.retry.lock().as_ref() {
+            thread.unpark();
+        }
+        Ok(())
+    }
+
+    /// Re-read the backing `RemoteProfile` secret (Keychain or token file) and
+    /// update the supervisor's cached token.
+    pub fn reload_profile_token(&self) -> anyhow::Result<()> {
+        let profile = self
+            .inner
+            .profile
+            .as_ref()
+            .context("supervisor has no backing remote profile")?;
+        self.update_token(profile.secret()?)
     }
 
     fn remote_credentials(&self) -> Result<(String, String, ManagedInstance), ProbeError> {
@@ -1073,14 +1145,6 @@ impl DaemonSupervisor {
     }
 }
 
-impl Drop for DaemonSupervisor {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) == 1 {
-            self.inner.running.store(false, Ordering::Release);
-        }
-    }
-}
-
 fn remote_backoff(failures: u32, jitter: u8) -> Duration {
     let base = (500u64 << failures.min(6)).min(24_000);
     Duration::from_millis(base + base * u64::from(jitter) / 1020)
@@ -1194,9 +1258,14 @@ fn monitor_external(
 ) {
     let mut failures = 0;
     let mut delay = Duration::ZERO;
+    let mut wait_indefinitely = false;
     loop {
-        if !delay.is_zero() {
+        if wait_indefinitely {
+            std::thread::park();
+            wait_indefinitely = false;
+        } else if !delay.is_zero() {
             std::thread::park_timeout(delay);
+            delay = Duration::ZERO;
         }
         let Some(inner) = weak.upgrade() else {
             return;
@@ -1205,24 +1274,39 @@ fn monitor_external(
         if !inner.running.load(Ordering::Acquire) {
             return;
         }
-        delay = REBUILD_POLL_INTERVAL;
         if inner.paused.load(Ordering::Acquire) || inner.failure.lock().is_some() {
-            delay = Duration::from_secs(30);
+            drop(inner);
+            wait_indefinitely = true;
             continue;
         }
-        let (previous, address, token, instance) = match &*inner.target.lock() {
-            DaemonTarget::Remote {
-                client,
-                address,
-                token,
-                instance,
-            } if client.is_disconnected() => (
-                client.clone(),
-                address.clone(),
-                token.clone(),
-                instance.expected(),
-            ),
-            _ => continue,
+        let (previous, address, token, instance) = {
+            let target = inner.target.lock();
+            match &*target {
+                DaemonTarget::Remote {
+                    client,
+                    address,
+                    token,
+                    instance,
+                } if client.is_disconnected() => (
+                    client.clone(),
+                    address.clone(),
+                    token.clone(),
+                    instance.expected(),
+                ),
+                DaemonTarget::Remote { client, .. } => {
+                    client.wake_on_disconnect(std::thread::current());
+                    drop(target);
+                    drop(inner);
+                    wait_indefinitely = true;
+                    continue;
+                }
+                _ => {
+                    drop(target);
+                    drop(inner);
+                    wait_indefinitely = true;
+                    continue;
+                }
+            }
         };
         drop(inner);
         let attempt = (|| -> anyhow::Result<_> {
@@ -1285,6 +1369,7 @@ fn monitor_external(
                     | ProbeError::InvalidAddress
                     | ProbeError::InvalidResponse
                     | ProbeError::InstanceMismatch
+                    | ProbeError::StoreMismatch
                     | ProbeError::NotManaged),
                 ) = error.downcast_ref::<ProbeError>()
                 {
@@ -1724,6 +1809,7 @@ mod tests {
         let supervisor = DaemonSupervisor::from_target(
             DaemonTarget::Local(process),
             Some("/nonexistent/launcher-daemon".into()),
+            None,
             Some(DaemonExposureSettings::default()),
             DaemonSettings::default(),
         )
@@ -1879,10 +1965,7 @@ mod tests {
             while daemon.connection_error().is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(
-                daemon.connection_error(),
-                Some(ProbeError::InstanceMismatch)
-            );
+            assert_eq!(daemon.connection_error(), Some(ProbeError::StoreMismatch));
             assert!(daemon.client().same_connection(&previous));
             assert!(previous.is_disconnected());
             assert!(updates.try_recv().is_err());
@@ -2142,5 +2225,25 @@ mod tests {
             desktop_client_address("[::]:34123").unwrap().to_string(),
             "[::1]:34123"
         );
+    }
+
+    #[test]
+    fn remote_supervisor_updates_token_and_stops_immediately_on_drop() {
+        let supervisor = DaemonSupervisor::connect_in_background("127.0.0.1:1", "initial".into())
+            .expect("background supervisor");
+        assert!(supervisor.is_remote());
+        assert!(!supervisor.is_desktop_child());
+        assert!(!supervisor.is_managed());
+        *supervisor.inner.failure.lock() = Some(ProbeError::Authentication);
+        supervisor.update_token("rotated".into()).unwrap();
+        assert_eq!(supervisor.connection_error(), None);
+        assert!(supervisor.update_token("   ".into()).is_err());
+        let weak = Arc::downgrade(&supervisor.inner);
+        drop(supervisor);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(weak.strong_count(), 0);
     }
 }

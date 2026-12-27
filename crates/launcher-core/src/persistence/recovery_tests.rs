@@ -562,7 +562,7 @@ fn store_identity_survives_worker_restart_and_rejects_another_database_before_re
             serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(
             reply,
-            json!({"type":"rejected", "message":"instance mismatch"})
+            json!({"type":"rejected", "message":"store mismatch"})
         );
     });
 }
