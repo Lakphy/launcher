@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.5]
+
+- Distinguish database replacement from managed instance mismatches on reconnect, add keep-alive heartbeats for remote standalone daemons, and switch reconnect monitoring to event-driven wakeups.
+- Isolate desktop transfers, previews, autocomplete, usage, and quota updates per connection, and keep device preferences synchronized across windows.
+- Extend store identity verification and per-server isolation across the shared client SDK, Web, and mobile apps, including unified reconnect handling, image caches, preferences, and runtime state.
+
 ## [0.7.4]
 
 - Launcher checks the identity of a reconnecting server before sending pending edits, drafts, or deletions.
