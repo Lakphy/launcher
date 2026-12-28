@@ -430,7 +430,11 @@ try {
   await stop();
   const sibling = query(["init", "--instance", "isolated", "--bind", bind, "--no-background-quota"]);
   assert.notEqual(sibling.instanceId, home.instanceId);
-  assert.equal(query(["--version"], process.env, 2).error.code, "configuration");
+  // With multiple local instances, host-independent `--version` stays on the
+  // invoked CLI instead of guessing an instance, while host commands require
+  // explicit `--instance NAME`.
+  assert.equal(query(["--version"]).buildId, old.buildId);
+  assert.equal(query(["doctor"], process.env, 2).error.code, "configuration");
   assert.equal(query(["--version", "--instance", "isolated"]).buildId, old.buildId);
   assert.equal(query(["--version", "--instance", "home"]).buildId, target.buildId);
   console.log("PASS two instances keep distinct CLI releases and require unambiguous selection");
