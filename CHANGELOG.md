@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.6]
+
+- Hide inline remote tracking branches on Git repository cards and reveal the upstream branch on hover.
+- Add a detailed branch selector when clicking a branch on Git repository cards, showing branch name, 6-character commit ID, latest author, and last updated time with search and branch switching across single and nested repositories.
+- Replace the composer footer branch button popover with the interactive Git repository card overlay, supporting nested branch switching and repository actions.
+
 ## [0.7.5]
 
 - Distinguish database replacement from managed instance mismatches on reconnect, add keep-alive heartbeats for remote standalone daemons, and switch reconnect monitoring to event-driven wakeups.
