@@ -3321,31 +3321,55 @@ impl Launcher {
         )
     }
 
-    fn render_branch_selector(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_branch_selector(&mut self, cx: &mut Context<Self>) -> (Option<AnyElement>, bool) {
         let theme = Theme::current(cx);
-        let session = self.selected_session()?;
+        let Some(session) = self.selected_session() else {
+            return (None, false);
+        };
         let workspace = session.workspace.clone();
-        let workspace_path = self.workspace_path_for_session(session)?.to_path_buf();
-        self.selected_project()
-            .filter(|project| !project.is_projectless())?;
+        let Some(workspace_path) = self
+            .workspace_path_for_session(session)
+            .map(Path::to_path_buf)
+        else {
+            return (None, false);
+        };
+        if self
+            .selected_project()
+            .is_none_or(Project::is_projectless)
+        {
+            return (None, false);
+        }
         let branch_enabled = !session.is_busy()
             && !self.server.promptless_runtime_starts.contains(&session.id)
             && !self.repository_busy(&workspace_path);
         let planned_worktree = matches!(workspace, SessionWorkspace::NewWorktree { .. });
-        let snapshot = self.branch_snapshot_for_workspace(&workspace_path, cx)?;
-        let selected_branch = match &workspace {
-            SessionWorkspace::Local => snapshot.display_branch().map(str::to_owned),
-            SessionWorkspace::NewWorktree { base_branch } => base_branch
-                .clone()
-                .or_else(|| snapshot.default_branch.clone())
-                .or_else(|| snapshot.display_branch().map(str::to_owned)),
-            SessionWorkspace::Worktree { branch, .. } => snapshot
-                .current
-                .clone()
-                .or_else(|| Some(branch.clone()))
-                .or_else(|| snapshot.detached_head.clone()),
+        let snapshot = self.branch_snapshot_for_workspace(&workspace_path, cx);
+        let has_checkout = snapshot.is_some();
+        let has_repositories = self
+            .server
+            .git
+            .repositories
+            .has_snapshot(&workspace_path)
+            && self.can_review_workspace();
+        if !has_checkout && (planned_worktree || !has_repositories) {
+            return (None, false);
         }
-        .unwrap_or_else(|| tr!("branches.detached_head"));
+
+        let selected_branch = snapshot.as_ref().map(|snapshot| {
+            match &workspace {
+                SessionWorkspace::Local => snapshot.display_branch().map(str::to_owned),
+                SessionWorkspace::NewWorktree { base_branch } => base_branch
+                    .clone()
+                    .or_else(|| snapshot.default_branch.clone())
+                    .or_else(|| snapshot.display_branch().map(str::to_owned)),
+                SessionWorkspace::Worktree { branch, .. } => snapshot
+                    .current
+                    .clone()
+                    .or_else(|| Some(branch.clone()))
+                    .or_else(|| snapshot.detached_head.clone()),
+            }
+            .unwrap_or_else(|| tr!("branches.detached_head"))
+        });
 
         let weak = cx.entity().downgrade();
         let search = self.branch_search.clone();
@@ -3357,399 +3381,151 @@ impl Launcher {
             let reset_create = create_input.clone();
             let picker_focus = search_focus.clone();
             self.menu_handle_with(BRANCH_PICKER_MENU_ID, cx, move |open, window, cx| {
+                let mut open_planned = false;
+                let mut card_focus: Option<FocusHandle> = None;
                 let _ = toggle_weak.update(cx, |this, cx| {
                     if open {
-                        this.branch_picker_target = this.current_branch_picker_target();
-                        this.branch_picker_mode = BranchPickerMode::Browse;
-                        this.branch_picker_highlight = None;
-                        let project_name = this
-                            .selected_project()
-                            .map(Project::display_name)
-                            .unwrap_or_else(|| tr!("project.project_lower"));
-                        reset_search.update(cx, |input, cx| {
-                            input.set_placeholder(
-                                tr!("branches.search_project", project = project_name),
-                                cx,
-                            );
-                            input.clear(cx);
+                        open_planned = this.selected_session().is_some_and(|session| {
+                            matches!(session.workspace, SessionWorkspace::NewWorktree { .. })
                         });
-                        reset_create.update(cx, |input, cx| input.clear(cx));
-                        this.refresh_selected_branch_snapshot(cx);
+                        if open_planned {
+                            this.branch_picker_target = this.current_branch_picker_target();
+                            this.branch_picker_mode = BranchPickerMode::Browse;
+                            this.branch_picker_highlight = None;
+                            let project_name = this
+                                .selected_project()
+                                .map(Project::display_name)
+                                .unwrap_or_else(|| tr!("project.project_lower"));
+                            reset_search.update(cx, |input, cx| {
+                                input.set_placeholder(
+                                    tr!("branches.search_project", project = project_name),
+                                    cx,
+                                );
+                                input.clear(cx);
+                            });
+                            reset_create.update(cx, |input, cx| input.clear(cx));
+                            this.refresh_selected_branch_snapshot(cx);
+                        } else {
+                            this.refresh_revealed_repositories();
+                            this.request_workspace_repositories(cx);
+                            card_focus = this
+                                .menus
+                                .borrow()
+                                .get(BRANCH_PICKER_MENU_ID)
+                                .map(|handle| handle.focus_handle().clone());
+                        }
                     } else {
-                        this.branch_picker_target = None;
-                        this.branch_picker_mode = BranchPickerMode::Browse;
+                        if this
+                            .branch_picker_target
+                            .as_ref()
+                            .is_some_and(|target| target.planned)
+                        {
+                            this.branch_picker_target = None;
+                            this.branch_picker_mode = BranchPickerMode::Browse;
+                        }
                         let focus = this.composer_focus(cx);
                         window.focus(&focus, cx);
                     }
                     cx.notify();
                 });
                 if open {
-                    let picker_focus = picker_focus.clone();
-                    crate::ui::menu::focus_after_mount(picker_focus, window);
+                    if open_planned {
+                        let picker_focus = picker_focus.clone();
+                        crate::ui::menu::focus_after_mount(picker_focus, window);
+                    } else if let Some(card_focus) = card_focus {
+                        crate::ui::menu::focus_after_mount(card_focus, window);
+                    }
                 }
             })
         };
 
+        let trigger_enabled = if planned_worktree {
+            branch_enabled
+        } else {
+            true
+        };
+        let trigger_icon = if has_checkout {
+            "icons/git-branch.svg"
+        } else {
+            "icons/git-commit-horizontal.svg"
+        };
+        let trigger_label = if has_checkout && self.checkout_pending(&workspace_path) {
+            tr!("branches.switching")
+        } else {
+            selected_branch
+                .clone()
+                .unwrap_or_else(|| tr!("repositories.title"))
+        };
         let trigger = MenuChip::new("workspace-branch")
-            .icon("icons/git-branch.svg", theme.text_tertiary)
-            .label(if self.checkout_pending(&workspace_path) {
-                tr!("branches.switching")
-            } else {
-                selected_branch.clone()
-            })
-            .caret(branch_enabled)
-            .disabled(!branch_enabled)
-            .selected(branch_enabled && handle.is_open())
+            .icon(trigger_icon, theme.text_tertiary)
+            .label(trigger_label)
+            .caret(trigger_enabled)
+            .disabled(!trigger_enabled)
+            .selected(trigger_enabled && handle.is_open())
             .max_w(px(210.0));
-        if !branch_enabled {
-            return Some(trigger.into_any_element());
+        if !trigger_enabled {
+            return (Some(trigger.into_any_element()), has_checkout);
         }
 
-        let normalized_query = self
-            .branch_search
-            .read(cx)
-            .content()
-            .trim()
-            .to_ascii_lowercase();
-        let visible_branches = Rc::new(
-            if handle.is_open() && self.branch_picker_mode == BranchPickerMode::Browse {
-                visible_branch_entries(&snapshot.branches, &selected_branch, &normalized_query)
-            } else {
-                Vec::new()
-            },
-        );
-        let allow_create = !planned_worktree;
-        let actions = Rc::new(
-            visible_branches
-                .iter()
-                .filter(|branch| planned_worktree || !branch.checked_out_elsewhere)
-                .map(|branch| BranchPickerAction::Checkout(branch.name.clone()))
-                .chain(allow_create.then_some(BranchPickerAction::Create))
-                .collect::<Vec<_>>(),
-        );
-        let highlight = self
-            .branch_picker_highlight
-            .filter(|index| *index < actions.len());
-        let mode = self.branch_picker_mode;
-        if handle.is_open() && mode == BranchPickerMode::Browse {
-            self.sync_branch_picker_rows(&visible_branches);
-        }
-        let branch_list = self.branch_picker_list_state.clone();
-
-        Some(popover(
-            trigger,
-            &handle,
-            MenuAlign::AboveLeft,
-            move |popover, _window, _cx| {
-                let popover = popover.clone();
-                let next_actions = actions.clone();
-                let previous_actions = actions.clone();
-                let confirm_actions = actions.clone();
-                let dismiss_weak = weak.clone();
-                let next_weak = weak.clone();
-                let previous_weak = weak.clone();
-                let confirm_weak = weak.clone();
-                let confirm_popover = popover.clone();
-
-                let body = if mode == BranchPickerMode::Create {
-                    div()
-                        .w_full()
-                        .p(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(tokens::font::body())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(icon("icons/plus.svg", 14.0, theme.text_secondary))
-                                .child(tr!("branches.create_and_checkout")),
-                        )
-                        .child(
-                            div()
-                                .mt(px(12.0))
-                                .h(px(36.0))
-                                .px(px(10.0))
-                                .rounded(tokens::radius::sm())
-                                .border_1()
-                                .border_color(theme.border_strong)
-                                .bg(theme.surface)
-                                .flex()
-                                .items_center()
-                                .child(div().flex_1().min_w_0().child(create_input.clone())),
-                        )
-                        .child(
-                            div()
-                                .mt(px(9.0))
-                                .text_size(tokens::font::subhead())
-                                .text_color(theme.text_tertiary)
-                                .child(tr!("branches.create_hint")),
-                        )
-                        .into_any_element()
-                } else {
-                    let rows = if visible_branches.is_empty() {
-                        gpui_component::empty::Empty::new()
-                            .h(px(64.0))
-                            .p_0()
-                            .flex_none()
-                            .text_size(tokens::font::subhead())
-                            .text_color(theme.text_ghost)
-                            .child(tr!("branches.none_found"))
-                            .into_any_element()
-                    } else {
-                        let list_branches = visible_branches.clone();
-                        let list_actions = actions.clone();
-                        let list_selected_branch = selected_branch.clone();
-                        let list_weak = weak.clone();
-                        let list_popover = popover.clone();
-                        let height =
-                            (visible_branches.len() as f32 * BRANCH_PICKER_ROW_HEIGHT).min(260.0);
-                        div()
-                            .id("branch-picker-list")
-                            .role(gpui::Role::ListBox)
-                            .aria_label(tr!("branches.title"))
-                            .w_full()
-                            .h(px(height))
-                            .flex_none()
-                            .px(px(4.0))
-                            .child(
-                                list(branch_list.clone(), move |index, _window, _cx| {
-                                    let Some(branch) = list_branches.get(index) else {
-                                        return div().into_any_element();
-                                    };
-                                    let selected = branch.name == list_selected_branch;
-                                    let disabled =
-                                        branch.checked_out_elsewhere && !planned_worktree;
-                                    let highlighted = highlight
-                                        .and_then(|index| list_actions.get(index))
-                                        .is_some_and(|action| {
-                                            matches!(
-                                                action,
-                                                BranchPickerAction::Checkout(name)
-                                                    if name == &branch.name
-                                            )
-                                        });
-                                    let color = if disabled {
-                                        theme.text_ghost
-                                    } else {
-                                        theme.text
-                                    };
-                                    let row = div()
-                                        .id(SharedString::from(format!(
-                                            "branch-row-{}",
-                                            branch.name
-                                        )))
-                                        .role(gpui::Role::ListBoxOption)
-                                        .aria_label(branch.name.clone())
-                                        .aria_selected(selected)
-                                        .when(highlighted, |row| row.aria_active_descendant())
-                                        .w_full()
-                                        .h(px(BRANCH_PICKER_ROW_HEIGHT))
-                                        .px(px(8.0))
-                                        .rounded(tokens::radius::sm())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .when(disabled, |element| element.cursor_default())
-                                        .when(highlighted, |element| {
-                                            element.bg(theme.overlay_strong)
-                                        })
-                                        .when(!disabled, |element| {
-                                            element
-                                                .cursor_pointer()
-                                                .hover(|element| element.bg(theme.overlay))
-                                                .active(|element| element.opacity(0.85))
-                                        })
-                                        .child(icon("icons/git-branch.svg", 12.0, color))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_size(tokens::font::subhead())
-                                                .line_height(sp(15.0))
-                                                .text_color(color)
-                                                .child(SharedString::from(branch.name.clone())),
-                                        )
-                                        .when(selected, |element| {
-                                            element.child(icon(
-                                                "icons/check.svg",
-                                                11.0,
-                                                theme.text_secondary,
-                                            ))
-                                        });
-                                    if disabled {
-                                        row.into_any_element()
-                                    } else {
-                                        let branch_name = branch.name.clone();
-                                        let select_weak = list_weak.clone();
-                                        let select_popover = list_popover.clone();
-                                        row.on_click(move |_, window, cx| {
-                                            let should_close = select_weak
-                                                .update(cx, |this, cx| {
-                                                    this.choose_workspace_branch(
-                                                        branch_name.clone(),
-                                                        cx,
-                                                    )
-                                                })
-                                                .unwrap_or(false);
-                                            if should_close {
-                                                select_popover.close(window, cx);
-                                                window.refresh();
-                                            }
-                                        })
-                                        .into_any_element()
-                                    }
-                                })
-                                .size_full(),
+        if planned_worktree {
+            let repository = snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.repository.clone())
+                .unwrap_or_else(|| workspace_path.clone());
+            let selected_branch =
+                selected_branch.unwrap_or_else(|| tr!("branches.detached_head"));
+            return (
+                Some(popover(
+                    trigger,
+                    &handle,
+                    MenuAlign::AboveLeft,
+                    move |popup, window, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.render_branch_picker_panel(
+                                &repository,
+                                &selected_branch,
+                                true,
+                                popup,
+                                window,
+                                cx,
                             )
-                            .into_any_element()
-                    };
-
-                    let create_row = allow_create.then(|| {
-                        let create_weak = weak.clone();
-                        button(
-                            "create-workspace-branch",
-                            ButtonVariant::Ghost,
-                            ButtonSize::Sm,
-                            false,
-                            &theme,
-                        )
-                        .accessibility_label(tr!("branches.create_and_checkout_ellipsis"))
-                        .tab_stop(false)
-                        .mx(px(4.0))
-                        .h(px(BRANCH_PICKER_ROW_HEIGHT))
-                        .px(px(8.0))
-                        .when(
-                            highlight.and_then(|index| actions.get(index))
-                                == Some(&BranchPickerAction::Create),
-                            |element| element.bg(theme.overlay_strong),
-                        )
-                        .child(icon("icons/plus.svg", 12.0, theme.text_secondary))
-                        .child(
-                            div()
-                                .text_size(tokens::font::subhead())
-                                .line_height(sp(15.0))
-                                .text_color(theme.text)
-                                .child(tr!("branches.create_and_checkout_ellipsis")),
-                        )
-                        .child(div().flex_1())
-                        .on_click(move |_, window, cx| {
-                            let _ = create_weak.update(cx, |this, cx| {
-                                this.begin_branch_creation(window, cx);
-                            });
                         })
-                    });
+                        .unwrap_or_else(|_| div().into_any_element())
+                    },
+                )),
+                has_checkout,
+            );
+        }
 
+        (
+            Some(popover(
+                trigger,
+                &handle,
+                MenuAlign::AboveLeft,
+                move |popup, window, cx| {
+                    let width =
+                        (f32::from(window.viewport_size().width) - 24.0).clamp(320.0, 480.0);
+                    let card = weak
+                        .update(cx, |this, cx| {
+                            this.render_repository_card(
+                                repository_card::CardSite::ComposerPopover,
+                                width,
+                                Some(popup),
+                                window,
+                                cx,
+                            )
+                        })
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| div().into_any_element());
                     div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(px(52.0))
-                                .px(px(12.0))
-                                .pt(px(10.0))
-                                .pb(px(8.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(tokens::size::control_lg())
-                                        .px(px(10.0))
-                                        .rounded(tokens::radius::md())
-                                        .bg(theme.inset)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .flex()
-                                        .items_center()
-                                        .gap(tokens::space::sm())
-                                        .child(icon(
-                                            "icons/search.svg",
-                                            tokens::size::ICON_MD,
-                                            theme.text_tertiary,
-                                        ))
-                                        .child(div().flex_1().min_w_0().child(search.clone())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(14.0))
-                                .pt(px(3.0))
-                                .pb(px(6.0))
-                                .text_size(tokens::font::caption())
-                                .line_height(tokens::font::caption_line())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_tertiary)
-                                .child(tr!("branches.title")),
-                        )
-                        .child(rows)
-                        .when_some(create_row, |element, create_row| {
-                            element
-                                .child(h_divider(theme.border).mx(px(6.0)).my(px(4.0)))
-                                .child(create_row)
-                                .child(div().h(px(4.0)))
-                        })
+                        .track_focus(popup.focus_handle())
+                        .child(card)
                         .into_any_element()
-                };
-
-                div()
-                    .w(px(360.0))
-                    .max_h(px(390.0))
-                    .rounded(tokens::radius::lg())
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.raised)
-                    .flex()
-                    .flex_col()
-                    .on_action(move |_: &SelectNextEntry, _, cx| {
-                        let _ = next_weak.update(cx, |this, cx| {
-                            this.move_branch_picker_highlight("down", &next_actions, cx);
-                        });
-                    })
-                    .on_action(move |_: &SelectPreviousEntry, _, cx| {
-                        let _ = previous_weak.update(cx, |this, cx| {
-                            this.move_branch_picker_highlight("up", &previous_actions, cx);
-                        });
-                    })
-                    .on_action(move |_: &ConfirmEntry, window, cx| {
-                        let should_close = confirm_weak
-                            .update(cx, |this, cx| {
-                                this.confirm_branch_picker_action(&confirm_actions, window, cx)
-                            })
-                            .unwrap_or(false);
-                        if should_close {
-                            confirm_popover.close(window, cx);
-                            window.refresh();
-                        }
-                    })
-                    // Escape backs the create form out to browsing. The rest
-                    // of the peel is the fields' own clear-on-escape: a
-                    // non-empty filter (or typed branch name) clears before
-                    // this handler ever sees the keystroke, and an empty
-                    // browse view propagates on to the menu's own dismiss.
-                    .on_action(move |_: &DismissMenu, window, cx| {
-                        let handled = dismiss_weak
-                            .update(cx, |this, cx| {
-                                if this.branch_picker_mode == BranchPickerMode::Create {
-                                    this.cancel_branch_creation(window, cx);
-                                    return true;
-                                }
-                                false
-                            })
-                            .unwrap_or(false);
-                        if !handled {
-                            cx.propagate();
-                        }
-                    })
-                    .child(body)
-                    .into_any_element()
-            },
-        ))
+                },
+            )),
+            has_checkout,
+        )
     }
 
     fn render_worktree_selector(
@@ -3896,9 +3672,9 @@ impl Launcher {
             project_trigger.into_any_element()
         };
 
-        let branch_selector = self.render_branch_selector(cx);
+        let (branch_selector, has_checkout) = self.render_branch_selector(cx);
         let worktree_selector =
-            self.render_worktree_selector(branch_selector.is_some(), can_configure_workspace, cx);
+            self.render_worktree_selector(has_checkout, can_configure_workspace, cx);
 
         let usage_meter = self.render_usage_meter(cx);
         div()
@@ -3931,9 +3707,10 @@ impl Launcher {
     }
 }
 
-/// Branches matching the search, with the selected branch pinned first and
-/// every other row sorted by name. Disabled worktree-owned rows stay in the
-/// result; the UI needs to explain why Git cannot switch to them.
+/// Branches matching the search (by branch name, commit hash, or author), with
+/// the selected branch pinned first and remaining branches ordered by most
+/// recent update then name. Disabled worktree-owned rows stay in the result;
+/// the UI needs to explain why Git cannot switch to them.
 pub(super) fn visible_branch_entries(
     branches: &[crate::git_branch::BranchEntry],
     selected_branch: &str,
@@ -3943,9 +3720,17 @@ pub(super) fn visible_branch_entries(
     let mut visible = branches
         .iter()
         .filter(|branch| {
-            normalized_query
-                .split_whitespace()
-                .all(|token| branch.name.to_ascii_lowercase().contains(token))
+            normalized_query.split_whitespace().all(|token| {
+                branch.name.to_ascii_lowercase().contains(token)
+                    || branch
+                        .commit_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_ascii_lowercase().contains(token))
+                    || branch
+                        .author
+                        .as_deref()
+                        .is_some_and(|author| author.to_ascii_lowercase().contains(token))
+            })
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -3954,6 +3739,7 @@ pub(super) fn visible_branch_entries(
         let right_selected = right.name == selected_branch;
         right_selected
             .cmp(&left_selected)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.name.cmp(&right.name))
     });
     visible

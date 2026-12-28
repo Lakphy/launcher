@@ -14,6 +14,7 @@ mod picker;
 pub(super) enum CardSite {
     Greeting,
     Overview,
+    ComposerPopover,
 }
 
 impl CardSite {
@@ -30,6 +31,7 @@ impl CardSite {
         match self {
             Self::Greeting => "greeting",
             Self::Overview => "right-panel",
+            Self::ComposerPopover => "composer-popover",
         }
     }
 }
@@ -399,18 +401,24 @@ impl Launcher {
         &mut self,
         site: CardSite,
         width: f32,
+        parent_menu: Option<&ContextMenuHandle>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (path, refreshing) = self.request_workspace_repositories(cx)?;
         // Keep the previous results while refreshing, but never reuse another
         // workspace's tree (including when switching to a projectless draft).
-        let card = &self.server.git.repositories;
-        let snapshot = card.snapshot(&path)?.clone();
+        let snapshot = match self.server.git.repositories.snapshot(&path).cloned() {
+            Some(snapshot) => snapshot,
+            None if site == CardSite::ComposerPopover => {
+                return Some(self.render_loading_repository_card(width, cx));
+            }
+            None => return None,
+        };
         let legacy = if snapshot.has_repositories() {
             None
-        } else if site == CardSite::Overview {
-            Some(self.legacy_workspace_checkout(&path)?)
+        } else if matches!(site, CardSite::Overview | CardSite::ComposerPopover) {
+            Some(self.legacy_workspace_checkout(&path)?.to_owned())
         } else {
             return None;
         };
@@ -461,7 +469,8 @@ impl Launcher {
             .when(legacy.is_none(), |el| el.border_b_1())
             .border_color(theme.border);
         let mut container = div()
-            .w_full()
+            .when(site == CardSite::ComposerPopover, |el| el.w(px(width)))
+            .when(site != CardSite::ComposerPopover, |el| el.w_full())
             .when(site == CardSite::Greeting, |el| {
                 el.mt(sp(20.0)).max_w(px(CONTENT_MAX_WIDTH))
             })
@@ -474,7 +483,11 @@ impl Launcher {
             .rounded(tokens::radius::md())
             .border_1()
             .border_color(theme.border_strong)
-            .bg(theme.surface)
+            .bg(if site == CardSite::ComposerPopover {
+                theme.raised
+            } else {
+                theme.surface
+            })
             .text_size(tokens::font::subhead())
             .line_height(tokens::font::subhead_line())
             .text_color(theme.text_secondary);
@@ -486,8 +499,16 @@ impl Launcher {
                 .to_string_lossy()
                 .into_owned()
                 .into();
-            let menu =
-                self.repository_actions_menu(site, root, label.clone(), None, false, theme, cx)?;
+            let menu = self.repository_actions_menu(
+                site,
+                &root,
+                label.clone(),
+                None,
+                false,
+                parent_menu,
+                theme,
+                cx,
+            )?;
             container = container.child(
                 heading
                     .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
@@ -499,11 +520,24 @@ impl Launcher {
         } else if single {
             let row = &snapshot.rows[0];
             let status = row.status.as_ref().unwrap();
-            let controls = self.repository_controls(site, row, status, 0, layout, theme, cx);
+            let branch_control = self.repository_branch_control(
+                site,
+                row,
+                status,
+                index_zero(),
+                compact,
+                false,
+                parent_menu,
+                theme,
+                cx,
+            );
+            let controls =
+                self.repository_controls(site, row, status, 0, layout, parent_menu, theme, cx);
             container = container
                 .child(
                     heading
-                        .child(branch_label(prefix, 0, status, !compact, theme))
+                        .pl(sp(8.0))
+                        .child(branch_control)
                         .child(controls.remote)
                         .child(refresh),
                 )
@@ -553,7 +587,7 @@ impl Launcher {
                     })
                     .child(refresh),
             );
-            let expanded = card.expanded.get(&site) == Some(&path);
+            let expanded = self.server.git.repositories.expanded.get(&site) == Some(&path);
             let display = snapshot.card_rows(&self.server.state.pinned_repositories, expanded);
             let row_height = sp(62.0).to_pixels(rem).ceil();
             let build_pin = |this: &Self, row: &Row, pinned: bool, cx: &mut Context<Self>| {
@@ -583,10 +617,33 @@ impl Launcher {
                     })
             };
 
+            let mut rows_elements = Vec::with_capacity(display.indices.len());
             for (position, index) in display.indices.into_iter().enumerate() {
                 let row = &snapshot.rows[index];
+                let branch_control = row.status.as_ref().map(|status| {
+                    self.repository_branch_control(
+                        site,
+                        row,
+                        status,
+                        index,
+                        compact,
+                        true,
+                        parent_menu,
+                        theme,
+                        cx,
+                    )
+                });
                 let controls = row.status.as_ref().map(|status| {
-                    self.repository_controls(site, row, status, index, layout, theme, cx)
+                    self.repository_controls(
+                        site,
+                        row,
+                        status,
+                        index,
+                        layout,
+                        parent_menu,
+                        theme,
+                        cx,
+                    )
                 });
                 let pin =
                     (count > 1).then(|| build_pin(self, row, position < display.pinned_count, cx));
@@ -595,9 +652,32 @@ impl Launcher {
                     i if i == display.pinned_count => Some((0.0, theme.border_strong)),
                     _ => Some((14.0, theme.border)),
                 };
-                container = container.child(repository_row(
-                    prefix, row, index, row_height, layout, separator, controls, pin, theme,
+                rows_elements.push(repository_row(
+                    prefix,
+                    row,
+                    index,
+                    row_height,
+                    layout,
+                    separator,
+                    branch_control,
+                    controls,
+                    pin,
+                    theme,
                 ));
+            }
+            if site == CardSite::ComposerPopover && rows_elements.len() > 4 {
+                container = container.child(
+                    div()
+                        .id("composer-popover-repositories-list")
+                        .w_full()
+                        .max_h(px(320.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(rows_elements),
+                );
+            } else {
+                container = container.children(rows_elements);
             }
             if display.remaining > 0 {
                 let id = format!("{prefix}-toggle-repositories");
@@ -655,6 +735,266 @@ impl Launcher {
         }
         Some(container.into_any_element())
     }
+
+    fn render_loading_repository_card(&self, width: f32, cx: &App) -> AnyElement {
+        let theme = Theme::current(cx);
+        let branch_name = self
+            .selected_workspace_path()
+            .and_then(|path| {
+                self.server
+                    .git
+                    .visible_branch_snapshot
+                    .as_ref()
+                    .filter(|(p, _)| p.as_path() == path)
+                    .and_then(|(_, snapshot)| snapshot.display_branch())
+            })
+            .map(str::to_owned);
+        div()
+            .w(px(width))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(tokens::radius::md())
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.raised)
+            .text_size(tokens::font::subhead())
+            .line_height(tokens::font::subhead_line())
+            .text_color(theme.text_secondary)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(sp(36.0))
+                    .px(sp(14.0))
+                    .gap(sp(6.0))
+                    .bg(theme.overlay)
+                    .rounded_t(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(icon("icons/git-branch.svg", 14.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                branch_name.unwrap_or_else(|| tr!("repositories.title")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px(sp(14.0))
+                    .py(sp(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(sp(8.0))
+                    .text_color(theme.text_tertiary)
+                    .child(spinner(13.0, theme.text_tertiary))
+                    .child(tr!("common.loading")),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn repository_branch_control(
+        &self,
+        site: CardSite,
+        row: &Row,
+        status: &RepoStatus,
+        index: usize,
+        compact: bool,
+        align_end: bool,
+        parent_menu: Option<&ContextMenuHandle>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let prefix = site.slot_prefix();
+        let workspace = self
+            .selected_workspace_path()
+            .or_else(|| self.selected_project().map(|project| project.path.as_path()));
+        let checkout_pending =
+            self.server.git.pending(&row.root) == Some(&git_scope::Operation::Checkout);
+        let workspace_checkout = workspace.is_some_and(|path| path.starts_with(&row.root));
+        let session_busy = workspace_checkout
+            && self.selected_session().is_some_and(|session| {
+                session.is_busy()
+                    || self.server.promptless_runtime_starts.contains(&session.id)
+            });
+        let can_switch = !self.repository_busy(&row.root) && !session_busy;
+
+        // Show only the local branch inline; the remote upstream is surfaced
+        // in the hover tooltip so the header and rows stay uncluttered.
+        let display_branch = if checkout_pending {
+            tr!("branches.switching")
+        } else if compact {
+            status
+                .branch
+                .strip_prefix("HEAD · ")
+                .unwrap_or(&status.branch)
+                .to_owned()
+        } else {
+            status.branch.clone()
+        };
+        let tooltip_label = match &status.upstream {
+            Some(upstream) => format!("{} → {upstream}", status.branch),
+            None => status.branch.clone(),
+        };
+
+        let root = row.root.clone();
+        let repo_label = row.label.clone();
+        let menu_id = SharedString::from(format!(
+            "{prefix}-repository-branch-{}",
+            row.root.display()
+        ));
+        let weak = cx.entity().downgrade();
+        let search = self.branch_search.clone();
+        let create_input = self.branch_create_input.clone();
+        let search_focus = search.read(cx).focus_handle(cx);
+        let handle = {
+            let toggle_weak = weak.clone();
+            let toggle_root = root.clone();
+            let toggle_label = repo_label.clone();
+            let toggle_menu_id = menu_id.clone();
+            let reset_search = search.clone();
+            let reset_create = create_input.clone();
+            let picker_focus = search_focus.clone();
+            self.menu_handle_with(menu_id, cx, move |open, window, cx| {
+                let mut restore_focus: Option<FocusHandle> = None;
+                let _ = toggle_weak.update(cx, |this, cx| {
+                    if open {
+                        this.branch_picker_target =
+                            this.branch_picker_target_for_repository(toggle_root.clone());
+                        this.branch_picker_mode = BranchPickerMode::Browse;
+                        this.branch_picker_highlight = None;
+                        reset_search.update(cx, |input, cx| {
+                            input.set_placeholder(
+                                tr!("branches.search_project", project = toggle_label.clone()),
+                                cx,
+                            );
+                            input.clear(cx);
+                        });
+                        reset_create.update(cx, |input, cx| input.clear(cx));
+                        if !this.server.git.branch_snapshots.is_loading(&toggle_root) {
+                            this.server.git.branch_snapshots.invalidate(&toggle_root);
+                        }
+                    } else {
+                        if this.branch_picker_target.as_ref().is_some_and(|target| {
+                            !target.planned && target.repository == toggle_root
+                        }) {
+                            this.branch_picker_target = None;
+                            this.branch_picker_mode = BranchPickerMode::Browse;
+                        }
+                        restore_focus = this
+                            .menus
+                            .borrow()
+                            .get(&toggle_menu_id)
+                            .map(|handle| handle.trigger_focus().clone())
+                            .filter(|focus| focus.is_rendered(window));
+                    }
+                    cx.notify();
+                });
+                if open {
+                    let picker_focus = picker_focus.clone();
+                    crate::ui::menu::focus_after_mount(picker_focus, window);
+                } else if let Some(trigger_focus) = restore_focus {
+                    window.focus(&trigger_focus, cx);
+                }
+            })
+        };
+        if let Some(parent) = parent_menu {
+            parent.attach_child(&handle);
+        }
+
+        let is_open = handle.is_open();
+        let leading_icon = if checkout_pending {
+            spinner(13.0, theme.text_tertiary).into_any_element()
+        } else {
+            icon("icons/git-branch.svg", 14.0, theme.text_tertiary).into_any_element()
+        };
+        let trigger = div()
+            .id(SharedString::from(format!(
+                "{prefix}-repository-branch-{index}"
+            )))
+            .role(gpui::Role::Button)
+            .aria_label(tooltip_label.clone())
+            .aria_expanded(is_open)
+            .tooltip(Tooltip::text(tooltip_label))
+            .max_w_full()
+            .min_w_0()
+            .h(sp(24.0))
+            .px(sp(6.0))
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .flex()
+            .items_center()
+            .gap(sp(5.0))
+            .when(can_switch || is_open, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(theme.overlay_strong))
+                    .focus_visible(|style| style.border_color(theme.accent))
+            })
+            .when(is_open, |el| el.bg(theme.overlay_strong))
+            .child(leading_icon)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if checkout_pending {
+                        theme.text_secondary
+                    } else {
+                        theme.text
+                    })
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(display_branch),
+            )
+            .when(can_switch, |el| {
+                el.child(icon("icons/chevron-down.svg", 11.0, theme.text_tertiary))
+            });
+
+        let control = if can_switch || is_open {
+            let selected_branch = status.branch.clone();
+            let align = match (site, align_end) {
+                (CardSite::ComposerPopover, false) => MenuAlign::AboveLeft,
+                (CardSite::ComposerPopover, true) => MenuAlign::AboveRight,
+                (_, false) => MenuAlign::BelowLeft,
+                (_, true) => MenuAlign::BelowRight,
+            };
+            popover(trigger, &handle, align, move |popup, window, cx| {
+                weak.update(cx, |this, cx| {
+                    this.render_branch_picker_panel(
+                        &root,
+                        &selected_branch,
+                        false,
+                        popup,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            })
+        } else {
+            trigger.into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .when(align_end, |el| el.justify_end())
+            .child(control)
+    }
+}
+
+#[inline]
+fn index_zero() -> usize {
+    0
 }
 
 /// Keep the compact repository actions aligned at every font scale.
@@ -674,61 +1014,6 @@ fn repository_button(
         .text_color(theme.text_secondary)
 }
 
-fn branch_label(
-    prefix: &'static str,
-    index: usize,
-    status: &RepoStatus,
-    show_upstream: bool,
-    theme: Theme,
-) -> Stateful<Div> {
-    // A detached checkout uses "HEAD · <short oid>". Keep the identifying
-    // part visible even when there is only room for a few characters.
-    let branch = if show_upstream {
-        status.branch.as_str()
-    } else {
-        status
-            .branch
-            .strip_prefix("HEAD · ")
-            .unwrap_or(&status.branch)
-    };
-    let label = match &status.upstream {
-        Some(upstream) => format!("{} → {upstream}", status.branch),
-        None => status.branch.clone(),
-    };
-    div()
-        .id(SharedString::from(format!(
-            "{prefix}-repository-branch-{index}"
-        )))
-        .tooltip(Tooltip::text(label))
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap(sp(5.0))
-        .child(icon("icons/git-branch.svg", 14.0, theme.text_tertiary))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.text)
-                .font_weight(FontWeight::MEDIUM)
-                .child(branch.to_owned()),
-        )
-        .when_some(
-            status.upstream.as_ref().filter(|_| show_upstream),
-            |el, upstream| {
-                el.child(icon("icons/arrow-right.svg", 12.0, theme.text_ghost))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.text_tertiary)
-                            .child(upstream.clone()),
-                    )
-            },
-        )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn repository_row(
     prefix: &'static str,
@@ -737,6 +1022,7 @@ fn repository_row(
     height: Pixels,
     layout: actions::RowLayout,
     separator: Option<(f32, Hsla)>,
+    branch: Option<Div>,
     controls: Option<actions::RowControls>,
     pin: Option<Button>,
     theme: Theme,
@@ -784,14 +1070,9 @@ fn repository_row(
         .items_center()
         .gap(sp(if compact { 3.0 } else { 6.0 }))
         .child(name);
-    if let (Some(status), Some(controls)) = (&row.status, controls) {
-        let show_upstream = layout == actions::RowLayout::Full;
+    if let (Some(status), Some(branch), Some(controls)) = (&row.status, branch, controls) {
         body = body
-            .child(
-                line.child(branch_label(prefix, index, status, show_upstream, theme).justify_end())
-                    .child(controls.remote)
-                    .children(pin),
-            )
+            .child(line.child(branch).child(controls.remote).children(pin))
             .child(metrics(
                 prefix,
                 index,

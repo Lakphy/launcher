@@ -258,6 +258,11 @@ struct MenuState {
     /// outside-click capture must leave that click alone so the later trigger
     /// handler can close it; a context-menu row has no such handler.
     trigger_click_toggles: bool,
+    /// Nested popovers or dropdowns launched from inside this surface.
+    children: Vec<ContextMenuHandle>,
+    /// Deferred paint priority (`1` for top-level menus, incremented for
+    /// nested surfaces so they always paint above their parent).
+    deferred_priority: usize,
 }
 
 /// Cross-frame state for one context menu. The owner keeps one per menu site.
@@ -270,6 +275,9 @@ pub struct ContextMenuHandle {
     /// The trigger's bounds as of the last frame, so a dropdown can align under
     /// it. Recorded by a zero-cost canvas inside the trigger.
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The painted card bounds as of the last frame, used so a parent surface's
+    /// outside-click handler can ignore clicks that land inside an open child.
+    surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Notified with the new open state whenever the menu toggles, in order.
     /// The composer's caret preservation is one of these; a site can add its
     /// own on top.
@@ -280,12 +288,68 @@ pub struct ContextMenuHandle {
 impl ContextMenuHandle {
     pub fn new(cx: &mut App) -> Self {
         Self {
-            state: Rc::new(RefCell::new(MenuState::default())),
+            state: Rc::new(RefCell::new(MenuState {
+                deferred_priority: 1,
+                ..MenuState::default()
+            })),
             trigger_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
             trigger_bounds: Rc::new(Cell::new(None)),
+            surface_bounds: Rc::new(Cell::new(None)),
             on_toggle: Rc::new(Vec::new()),
         }
+    }
+
+    /// Register a nested dropdown or popover opened from inside this surface.
+    /// Clicks inside an open child will not dismiss the parent, closing the
+    /// parent cascades to open children, and the child paints at a higher
+    /// deferred priority.
+    pub fn attach_child(&self, child: &ContextMenuHandle) {
+        if Rc::ptr_eq(&self.state, &child.state) {
+            return;
+        }
+        let parent_priority = self.deferred_priority();
+        {
+            let mut state = self.state.borrow_mut();
+            if !state
+                .children
+                .iter()
+                .any(|existing| Rc::ptr_eq(&existing.state, &child.state))
+            {
+                state.children.push(child.clone());
+            }
+        }
+        let mut child_state = child.state.borrow_mut();
+        let next_priority = parent_priority.saturating_add(1);
+        if child_state.deferred_priority < next_priority {
+            child_state.deferred_priority = next_priority;
+        }
+    }
+
+    fn deferred_priority(&self) -> usize {
+        self.state.borrow().deferred_priority.max(1)
+    }
+
+    fn contains_descendant_hit(&self, position: Point<Pixels>) -> bool {
+        let children = self.state.borrow().children.clone();
+        for child in children {
+            if !child.is_open() {
+                continue;
+            }
+            let on_surface = child
+                .surface_bounds
+                .get()
+                .is_some_and(|bounds| bounds.contains(&position));
+            let on_trigger = child.state.borrow().trigger_click_toggles
+                && child
+                    .trigger_bounds
+                    .get()
+                    .is_some_and(|bounds| bounds.contains(&position));
+            if on_surface || on_trigger || child.contains_descendant_hit(position) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Stable focus identity for a keyboard-operable menu trigger.
@@ -358,6 +422,12 @@ impl ContextMenuHandle {
     }
 
     pub fn close(&self, window: &mut Window, cx: &mut App) {
+        let children = self.state.borrow().children.clone();
+        for child in children {
+            if child.is_open() {
+                child.close(window, cx);
+            }
+        }
         let (was_open, previous) = {
             let mut state = self.state.borrow_mut();
             let was_open = state.open.is_some();
@@ -371,6 +441,7 @@ impl ContextMenuHandle {
             state.trigger_click_toggles = false;
             (was_open, state.previous_focus.take())
         };
+        self.surface_bounds.set(None);
         if was_open {
             if self.focus.is_focused(window)
                 && let Some(previous) = previous.and_then(|focus| focus.upgrade())
@@ -422,7 +493,7 @@ impl ContextMenuHandle {
                 .trigger_bounds
                 .get()
                 .is_some_and(|bounds| bounds.contains(&event.position));
-        if on_toggling_trigger {
+        if on_toggling_trigger || self.contains_descendant_hit(event.position) {
             return;
         }
         self.close(window, cx);
@@ -509,6 +580,16 @@ fn open_menu(
 /// `inset_0` rather than `size_full`: an absolutely positioned child sizes
 /// against its containing block, so `size_full` inside a padded trigger reports
 /// the *content* box and the menu ends up indented by the trigger's padding.
+fn surface_bounds_probe(handle: &ContextMenuHandle) -> impl IntoElement {
+    let bounds = handle.surface_bounds.clone();
+    canvas(
+        move |probe: Bounds<Pixels>, _, _| bounds.set(Some(probe)),
+        |_, _, _, _| (),
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn trigger_bounds_probe(handle: &ContextMenuHandle) -> impl IntoElement {
     let bounds = handle.trigger_bounds.clone();
     canvas(
@@ -943,7 +1024,7 @@ where
                 px(TRIGGER_GAP),
                 px(8.0),
             ))
-            .with_priority(1),
+            .with_priority(handle.deferred_priority()),
         )
         .into_any_element()
 }
@@ -979,6 +1060,7 @@ impl RenderOnce for PopoverCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let body = (self.content)(&self.handle, window, cx);
         div()
+            .relative()
             .occlude()
             .key_context(MENU_CONTEXT)
             .on_action({
@@ -993,6 +1075,7 @@ impl RenderOnce for PopoverCard {
                 move |event, window, cx| handle.dismiss_on_down_out(event, window, cx)
             })
             .child(body)
+            .child(surface_bounds_probe(&self.handle))
     }
 }
 
@@ -1060,7 +1143,7 @@ where
                         items,
                     }),
             )
-            .with_priority(1),
+            .with_priority(handle.deferred_priority()),
         )
         .into_any_element()
 }
@@ -1129,6 +1212,7 @@ impl RenderOnce for MenuCard {
         }
 
         let mut surface = div()
+            .relative()
             .occlude()
             .track_focus(&self.handle.focus)
             .key_context(MENU_CONTEXT)
@@ -1182,7 +1266,7 @@ impl RenderOnce for MenuCard {
             }
             surface = surface.child(submenu_card);
         }
-        surface
+        surface.child(surface_bounds_probe(&self.handle))
     }
 }
 
@@ -1900,6 +1984,117 @@ mod tests {
             handle.close(window, cx);
             assert!(other.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    fn nested_popover_clicks_keep_parent_open_and_outside_closes_both(cx: &mut TestAppContext) {
+        struct NestedHarness {
+            parent: ContextMenuHandle,
+            child: ContextMenuHandle,
+            child_clicks: Rc<Cell<usize>>,
+        }
+        impl Render for NestedHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let child = self.child.clone();
+                let child_clicks = self.child_clicks.clone();
+                self.parent.attach_child(&child);
+                div().size_full().child(popover(
+                    div().w(px(120.0)).h(px(32.0)),
+                    &self.parent,
+                    MenuAlign::BelowLeft,
+                    move |_, _, _| {
+                        let child_clicks = child_clicks.clone();
+                        div()
+                            .w(px(200.0))
+                            .h(px(80.0))
+                            .child(popover(
+                                div().w(px(100.0)).h(px(28.0)),
+                                &child,
+                                MenuAlign::BelowLeft,
+                                move |_, _, _| {
+                                    let child_clicks = child_clicks.clone();
+                                    div()
+                                        .w(px(220.0))
+                                        .h(px(160.0))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            child_clicks.set(child_clicks.get() + 1);
+                                            cx.stop_propagation();
+                                        })
+                                        .into_any_element()
+                                },
+                            ))
+                            .into_any_element()
+                    },
+                ))
+            }
+        }
+
+        let parent = cx.update(ContextMenuHandle::new);
+        let child = cx.update(ContextMenuHandle::new);
+        let child_clicks = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| NestedHarness {
+            parent: parent.clone(),
+            child: child.clone(),
+            child_clicks: child_clicks.clone(),
+        });
+
+        // Open parent popover via its trigger at (0..120, 0..32).
+        cx.simulate_mouse_down(
+            point(px(10.0), px(10.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(parent.is_open());
+        cx.run_until_parked();
+
+        // Open child popover via its trigger inside parent at (0..100, 36..64).
+        cx.simulate_mouse_down(
+            point(px(20.0), px(45.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(parent.is_open());
+        assert!(child.is_open());
+        cx.run_until_parked();
+
+        // Click inside child popover below parent's bottom edge (y = 140 > 116).
+        cx.simulate_mouse_down(
+            point(px(40.0), px(140.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(child_clicks.get(), 1);
+        assert!(parent.is_open(), "click inside child must keep parent open");
+        assert!(child.is_open());
+
+        // Click inside parent outside child (x = 150, y = 50 -> outside child's trigger & below y=68).
+        cx.simulate_mouse_down(
+            point(px(150.0), px(50.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(parent.is_open(), "click inside parent must keep parent open");
+        assert!(!child.is_open(), "click outside child should dismiss child");
+
+        // Reopen child, then click completely outside both.
+        cx.simulate_mouse_down(
+            point(px(20.0), px(45.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(child.is_open());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(
+            point(px(500.0), px(400.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(!parent.is_open());
+        assert!(!child.is_open());
     }
 
     #[gpui::test]

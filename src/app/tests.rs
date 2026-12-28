@@ -278,14 +278,23 @@ fn branch_picker_pins_selection_and_filters_by_name() {
         BranchEntry {
             name: "topic/zebra".into(),
             checked_out_elsewhere: false,
+            commit_id: Some("a1b2c3".into()),
+            updated_at: Some(1_700_000_100),
+            author: Some("Alice".into()),
         },
         BranchEntry {
             name: "main".into(),
             checked_out_elsewhere: false,
+            commit_id: Some("def456".into()),
+            updated_at: Some(1_700_000_050),
+            author: Some("Bob".into()),
         },
         BranchEntry {
             name: "topic/apple".into(),
             checked_out_elsewhere: true,
+            commit_id: Some("7890ab".into()),
+            updated_at: Some(1_700_000_200),
+            author: Some("Charlie".into()),
         },
     ];
     assert_eq!(
@@ -297,6 +306,20 @@ fn branch_picker_pins_selection_and_filters_by_name() {
     );
     assert_eq!(
         visible_branch_entries(&branches, "main", "TOPIC APPLE")
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["topic/apple"]
+    );
+    assert_eq!(
+        visible_branch_entries(&branches, "main", "a1b2c3")
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["topic/zebra"]
+    );
+    assert_eq!(
+        visible_branch_entries(&branches, "main", "charlie")
             .iter()
             .map(|branch| branch.name.as_str())
             .collect::<Vec<_>>(),

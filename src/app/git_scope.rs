@@ -10,6 +10,8 @@ pub(super) struct GitScope {
     pub(super) branch_requests: DiscoveryRequests<PathBuf>,
     /// Stale-while-revalidate value for the selected checkout.
     pub(super) visible_branch_snapshot: Option<(PathBuf, BranchSnapshot)>,
+    /// Stale-while-revalidate value for a nested repository's open branch picker.
+    pub(super) visible_repository_branch_snapshot: Option<(PathBuf, BranchSnapshot)>,
     pub(super) sidebar_branch_labels: RefCell<HashMap<PathBuf, SharedString>>,
     pub(super) sidebar_branch_scan: sidebar::SidebarBranchScan,
     /// A commit already issued outlives its modal.
@@ -24,6 +26,7 @@ impl Default for GitScope {
             branch_snapshots: QueryCache::new(MAX_CACHED_WORKSPACES),
             branch_requests: DiscoveryRequests::new(),
             visible_branch_snapshot: None,
+            visible_repository_branch_snapshot: None,
             sidebar_branch_labels: RefCell::default(),
             sidebar_branch_scan: Default::default(),
             commit_operation: None,

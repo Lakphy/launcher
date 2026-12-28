@@ -50,6 +50,7 @@ impl RowTarget {
             CardSite::Overview => {
                 app.right_panel_visible && app.active_right_panel_surface().is_none()
             }
+            CardSite::ComposerPopover => true,
         };
         app.server.key() == self.server
             && app.server.state.selected_session == self.session
@@ -132,6 +133,7 @@ impl Launcher {
         label: SharedString,
         status: Option<&RepoStatus>,
         include_remote: bool,
+        parent_menu: Option<&ContextMenuHandle>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -158,6 +160,10 @@ impl Launcher {
             format!("{prefix}-repository-actions-{}", root.display()),
             cx,
         );
+        if let Some(parent) = parent_menu {
+            parent.attach_child(&handle);
+        }
+        let parent_for_menu = parent_menu.cloned();
         let commit_pending = self.pending_commit_repository() == Some(root);
         let commit_label = if commit_pending {
             self.commit_operation_status_label()?
@@ -203,15 +209,24 @@ impl Launcher {
                 root.display()
             )),
             &handle,
-            MenuAlign::BelowRight,
+            if site == CardSite::ComposerPopover {
+                MenuAlign::AboveRight
+            } else {
+                MenuAlign::BelowRight
+            },
             move |_| {
                 let commit_target = target.clone();
                 let commit_weak = weak.clone();
+                let commit_parent = parent_for_menu.clone();
                 let compare_target = target.clone();
                 let compare_weak = weak.clone();
+                let compare_parent = parent_for_menu.clone();
                 let mut items = vec![
                     MenuItem::Header(label.clone()),
                     MenuItem::new(commit_label.clone(), move |window, cx| {
+                        if let Some(parent) = &commit_parent {
+                            parent.close(window, cx);
+                        }
                         let _ = commit_weak.update(cx, |app, cx| {
                             if !commit_target.is_current(app) || !commit_target.can_commit(app) {
                                 return;
@@ -231,7 +246,10 @@ impl Launcher {
                     })
                     .icon("icons/git-commit-horizontal.svg")
                     .disabled(!can_commit),
-                    MenuItem::new(compare_label.clone(), move |_, cx| {
+                    MenuItem::new(compare_label.clone(), move |window, cx| {
+                        if let Some(parent) = &compare_parent {
+                            parent.close(window, cx);
+                        }
                         let _ = compare_weak.update(cx, |app, cx| {
                             if compare_target.is_current(app) {
                                 app.open_review(
@@ -247,10 +265,14 @@ impl Launcher {
                 if show_discard {
                     let discard_target = target.clone();
                     let discard_weak = weak.clone();
+                    let discard_parent = parent_for_menu.clone();
                     let discard_repo_label = label.to_string();
                     items.push(MenuItem::Separator);
                     items.push(
                         MenuItem::new(discard_label.clone(), move |window, cx| {
+                            if let Some(parent) = &discard_parent {
+                                parent.close(window, cx);
+                            }
                             let _ = discard_weak.update(cx, |app, cx| {
                                 if discard_target.is_current(app) {
                                     app.confirm_discard_repository_changes(
@@ -294,6 +316,7 @@ impl Launcher {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn repository_controls(
         &self,
         site: CardSite,
@@ -301,6 +324,7 @@ impl Launcher {
         status: &RepoStatus,
         index: usize,
         layout: RowLayout,
+        parent_menu: Option<&ContextMenuHandle>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> RowControls {
@@ -311,6 +335,7 @@ impl Launcher {
         let server = self.server.key();
         let pending = self.server.git.pending(&row.root);
         let disabled_by_operation = self.repository_busy(&row.root);
+        let discard_parent = parent_menu.cloned();
         let discard_button = (!menu_only && status.uncommitted > 0).then(|| {
             let root = row.root.clone();
             let repo_label = row.label.to_string();
@@ -359,6 +384,13 @@ impl Launcher {
                     && this.server.state.selected_session == session
                     && let Some(workspace) = workspace.clone()
                 {
+                    if let Some(parent) = &discard_parent {
+                        let parent = parent.clone();
+                        window.defer(cx, move |window, cx| {
+                            parent.close(window, cx);
+                            window.refresh();
+                        });
+                    }
                     this.confirm_discard_repository_changes(
                         workspace,
                         root.clone(),
@@ -435,9 +467,11 @@ impl Launcher {
                 row.label.clone(),
                 Some(status),
                 menu_only,
+                parent_menu,
                 theme,
                 cx,
             ));
+        let review_parent = parent_menu.cloned();
         let reviews = div()
             .flex()
             .min_w_0()
@@ -490,6 +524,7 @@ impl Launcher {
                     } else {
                         tip
                     };
+                    let review_parent = review_parent.clone();
                     button(
                         SharedString::from(format!("{prefix}-{id}-{index}")),
                         ButtonVariant::Ghost,
@@ -534,11 +569,18 @@ impl Launcher {
                                     .child(format!("-{deletions}")),
                             ),
                     )
-                    .on_activation(cx, move |this, _, cx| {
+                    .on_activation(cx, move |this, window, cx| {
                         if this.server.key() == server
                             && this.server.state.selected_session == session
                             && this.has_review_repository(&root)
                         {
+                            if let Some(parent) = &review_parent {
+                                let parent = parent.clone();
+                                window.defer(cx, move |window, cx| {
+                                    parent.close(window, cx);
+                                    window.refresh();
+                                });
+                            }
                             this.open_review(Some(root.clone()), source, cx);
                         }
                     })
@@ -547,7 +589,7 @@ impl Launcher {
         RowControls { remote, reviews }
     }
 
-    pub(super) fn has_review_repository(&self, root: &Path) -> bool {
+    pub(in crate::app) fn has_review_repository(&self, root: &Path) -> bool {
         self.selected_workspace_path()
             .or_else(|| self.selected_project().map(|p| p.path.as_path()))
             .and_then(|cwd| self.server.git.repositories.snapshot(cwd))

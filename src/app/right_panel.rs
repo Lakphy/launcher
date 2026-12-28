@@ -2920,7 +2920,7 @@ impl Launcher {
             let inner = width - tokens::size::WINDOW_EDGE_INSET - 2.0;
             let available = (inner - 2.0 * tokens::space::LG)
                 .min(f32::from(sp(560.0).to_pixels(window.rem_size())));
-            self.render_repository_card(site, available, window, cx)
+            self.render_repository_card(site, available, None, window, cx)
         });
         let body = match active {
             None => self

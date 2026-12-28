@@ -94,7 +94,7 @@ const CONTENT_MAX_WIDTH: f32 = 720.0;
 /// and the primary-modifier `/` toggle action.
 const MODEL_PICKER_MENU_ID: &str = "provider-model-picker";
 const BRANCH_PICKER_MENU_ID: &str = "workspace-branch-picker";
-const BRANCH_PICKER_ROW_HEIGHT: f32 = 26.0;
+const BRANCH_PICKER_ROW_HEIGHT: f32 = 50.0;
 const SIDEBAR_MIN_WIDTH: f32 = 216.0;
 const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 const UPDATER_BUTTON_COLLAPSED_WIDTH: f32 = 20.0;
@@ -1245,7 +1245,8 @@ pub struct Launcher {
     /// rows remain visible but never enter this index.
     branch_picker_highlight: Option<usize>,
     branch_picker_list_state: ListState,
-    branch_picker_row_cache: RefCell<Vec<crate::git_branch::BranchEntry>>,
+    branch_picker_row_cache: RefCell<(Pixels, Vec<crate::git_branch::BranchEntry>)>,
+    branch_picker_scrollbar: Rc<ScrollbarState>,
     /// The project pickers' shared filter field. The empty-state headline
     /// and the composer chip never have their panels open together.
     project_search: Entity<TextInput>,
@@ -2573,7 +2574,8 @@ impl Launcher {
                 branch_picker_mode: BranchPickerMode::Browse,
                 branch_picker_highlight: None,
                 branch_picker_list_state,
-                branch_picker_row_cache: RefCell::new(Vec::new()),
+                branch_picker_row_cache: RefCell::new((px(0.0), Vec::new())),
+                branch_picker_scrollbar: ScrollbarState::new(),
                 host_picker: None,
                 picker_preferences: Default::default(),
                 host_navigation: 0,

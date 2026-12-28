@@ -9,6 +9,18 @@ use crate::model::ProviderKind;
 pub struct BranchEntry {
     pub name: String,
     pub checked_out_elsewhere: bool,
+    /// Six-character abbreviated commit hash at the branch tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_id: Option<String>,
+    /// Unix timestamp (seconds) when the branch tip commit was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub updated_at: Option<i64>,
+    /// Author name of the branch tip commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]

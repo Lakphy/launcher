@@ -62,24 +62,38 @@ pub(crate) fn inspect_until(
     };
 
     // `%(worktreepath)` is empty for an available branch and points at the
-    // owning checkout otherwise. A NUL separates it from the branch name so
-    // paths containing spaces need no shell-style decoding.
+    // owning checkout otherwise. A NUL separates each field so paths and
+    // author names containing spaces need no shell-style decoding.
     let refs = git_stdout(
         cwd,
         deadline,
         &[
             "for-each-ref",
-            "--format=%(refname:short)%00%(worktreepath)",
+            "--format=%(refname:short)%00%(worktreepath)%00%(objectname)%00%(committerdate:unix)%00%(authorname)",
             "refs/heads",
         ],
     )?;
     let mut branches = refs
         .lines()
         .filter_map(|line| {
-            let (name, worktree_path) = line.split_once('\0')?;
+            let mut fields = line.split('\0');
+            let name = fields.next()?;
+            let worktree_path = fields.next()?;
             if name.is_empty() {
                 return None;
             }
+            let object_name = fields.next().unwrap_or("");
+            let commit_id = (!object_name.is_empty())
+                .then(|| object_name.chars().take(6).collect::<String>())
+                .filter(|id| !id.is_empty());
+            let updated_at = fields
+                .next()
+                .and_then(|value| value.trim().parse::<i64>().ok());
+            let author = fields
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
             let checked_out_elsewhere = if worktree_path.is_empty() {
                 false
             } else {
@@ -90,6 +104,9 @@ pub(crate) fn inspect_until(
             Some(BranchEntry {
                 name: name.to_owned(),
                 checked_out_elsewhere,
+                commit_id,
+                updated_at,
+                author,
             })
         })
         .collect::<Vec<_>>();
@@ -99,6 +116,7 @@ pub(crate) fn inspect_until(
         let right_current = current.as_deref() == Some(right.name.as_str());
         right_current
             .cmp(&left_current)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.name.cmp(&right.name))
     });
 
@@ -325,6 +343,9 @@ pub(crate) fn switch(root: &Path, branch: &str, create: bool) -> anyhow::Result<
         branches: vec![BranchEntry {
             name: branch.to_owned(),
             checked_out_elsewhere: false,
+            commit_id: None,
+            updated_at: None,
+            author: None,
         }],
         additions: 0,
         deletions: 0,
@@ -420,6 +441,23 @@ mod tests {
         let snapshot = inspect(&repository).unwrap().unwrap();
         assert_eq!(snapshot.current.as_deref(), Some("main"));
         assert_eq!(snapshot.branches[0].name, "main");
+        let head_oid = git_stdout(
+            &repository,
+            Instant::now() + INSPECT_BUDGET,
+            &["rev-parse", "HEAD"],
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.branches[0].commit_id.as_deref(),
+            Some(&head_oid[..6])
+        );
+        assert!(snapshot.branches[0].updated_at.is_some());
+        assert!(
+            snapshot.branches[0]
+                .author
+                .as_deref()
+                .is_some_and(|author| !author.is_empty())
+        );
         assert!(
             snapshot
                 .branches
@@ -436,6 +474,8 @@ mod tests {
                 .unwrap()
                 .checked_out_elsewhere
         );
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&repository);
     }
 
     #[test]
