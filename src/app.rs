@@ -25,7 +25,10 @@ use crate::computer_use::{
 };
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 use crate::git_branch::BranchSnapshot;
-use crate::input::{ComposerAttachmentPaste, ComposerEvent, ComposerInput, InputEvent, TextInput};
+use crate::input::{
+    ComposerAttachmentPaste, ComposerEvent, ComposerInput, HoveredPathTag, InputEvent,
+    PathTagHoverEvent, PathTagOpenEvent, TextInput,
+};
 use crate::md;
 use crate::model::{
     ActivityItem, ActivityKind, AgentSession, BackgroundWorkEvent, BackgroundWorkItem,
@@ -1290,10 +1293,15 @@ pub struct Launcher {
     mention_file_index_generation: u64,
     mention_file_index_path: Option<PathBuf>,
     mention_file_index_loading: bool,
+    /// Host directory listings for `@/` and `@~/` absolute path completion.
+    mention_dirs: HashMap<(PathBuf, bool), autocomplete::MentionDirState>,
+    mention_dirs_generation: u64,
     /// Set when a driver reports its command registry mid-drain; the drain
     /// has no `Context` to rebuild the drawn index itself.
     composer_sources_stale: bool,
     composer_autocomplete: autocomplete::AutocompleteUi,
+    composer_tag_hover: Option<HoveredPathTag>,
+    composer_tag_previews: HashMap<String, composer::ComposerTagPreview>,
     /// User-requested device saves. Only their names and cancellation flags
     /// are needed for the floating transfer controls.
     path_downloads: HashMap<Uuid, (SharedString, Arc<std::sync::atomic::AtomicBool>)>,
@@ -1615,6 +1623,7 @@ mod usage_page;
 mod window_chrome;
 
 pub use autocomplete::init as init_composer_autocomplete;
+pub(crate) use right_panel::file_icon_for_name;
 use background_work::{
     BackgroundWorkRegistry, work_kind_icon, work_status_color, work_status_label,
 };
@@ -2221,10 +2230,14 @@ impl Launcher {
                     ComposerEvent::Edited => {
                         this.prepare_file_mentions(cx);
                         this.cancel_removed_paths(cx);
+                        this.sync_composer_semantic_tags(cx);
                         this.schedule_composer_draft_save(cx);
                         cx.notify();
                     }
-                    ComposerEvent::Focus => cx.notify(),
+                    ComposerEvent::Focus => {
+                        this.prepare_file_mentions(cx);
+                        cx.notify();
+                    }
                     ComposerEvent::BackspaceOnEmpty => {}
                 },
             )
@@ -2257,6 +2270,21 @@ impl Launcher {
                 &composer,
                 |this: &mut Self, _, event: &ComposerAttachmentPaste, cx| {
                     this.stage_pasted_attachments(event.0.clone(), cx);
+                },
+            )
+            .detach();
+            cx.subscribe(
+                &composer,
+                |this: &mut Self, _, event: &PathTagHoverEvent, cx| {
+                    this.set_composer_tag_hover(event.0.clone(), cx);
+                },
+            )
+            .detach();
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this: &mut Self, _, event: &PathTagOpenEvent, window, cx| {
+                    this.open_composer_tag_preview(event.0.clone(), window, cx);
                 },
             )
             .detach();
@@ -2607,8 +2635,12 @@ impl Launcher {
                 mention_file_index_generation: 0,
                 mention_file_index_path: None,
                 mention_file_index_loading: false,
+                mention_dirs: HashMap::new(),
+                mention_dirs_generation: 0,
                 composer_sources_stale: false,
                 composer_autocomplete: autocomplete::AutocompleteUi::new(),
+                composer_tag_hover: None,
+                composer_tag_previews: HashMap::new(),
                 path_downloads: HashMap::new(),
                 image_preview: None,
                 image_preview_generation: 0,

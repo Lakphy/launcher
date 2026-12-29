@@ -4,8 +4,9 @@ use std::ops::Range;
 
 pub use launcher_protocol::composer::{
     CommandScope, FILE_INDEX_CAP, FILTER_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
-    detect_trigger, expand_command_template, localized_command_description,
-    merge_reported_commands, resolved_skill_submission, resolved_submission,
+    detect_trigger, expand_command_template, is_mention_boundary_before,
+    localized_command_description, merge_reported_commands, resolved_skill_submission,
+    resolved_submission,
 };
 use launcher_protocol::model::{ProviderKind, ProviderModelOption};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -406,6 +407,26 @@ mod tests {
             )
             .as_deref(),
             Some("$mattpocock-skills:to-spec carefully")
+        );
+        assert_eq!(
+            resolved_submission(
+                ProviderKind::Codex,
+                "please run /mattpocock-skills:to-spec on this",
+                std::slice::from_ref(&skill)
+            )
+            .as_deref(),
+            Some("please run $mattpocock-skills:to-spec on this")
+        );
+        let mut template_cmd = command("review", CommandScope::Project);
+        template_cmd.template = Some("Review carefully: $ARGUMENTS".into());
+        assert_eq!(
+            resolved_submission(
+                ProviderKind::Codex,
+                "/review with /mattpocock-skills:to-spec",
+                &[template_cmd, skill.clone()]
+            )
+            .as_deref(),
+            Some("Review carefully: with $mattpocock-skills:to-spec")
         );
         assert_eq!(
             resolved_submission(

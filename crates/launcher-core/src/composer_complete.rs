@@ -857,23 +857,37 @@ mod tests {
     }
 
     #[test]
-    fn slash_triggers_only_as_the_first_token_of_a_line() {
+    fn slash_distinguishes_prompt_start_commands_from_inline_skills() {
         let trigger = detect_trigger("/com", 4).expect("slash at start triggers");
         assert_eq!(trigger.kind, TriggerKind::Command);
         assert_eq!(trigger.query, "com");
         assert_eq!(trigger.range, 0..4);
 
-        assert!(detect_trigger("fix this /now", 13).is_none());
+        // Leading whitespace still counts as empty prompt start.
+        let trigger = detect_trigger("  /com", 6).expect("indented start slash triggers command");
+        assert_eq!(trigger.kind, TriggerKind::Command);
+        assert_eq!(trigger.query, "com");
+        assert_eq!(trigger.range, 2..6);
+
+        // Mid-prompt slash after whitespace triggers skills only.
+        let trigger = detect_trigger("fix this /now", 13).expect("mid-prompt slash triggers skill");
+        assert_eq!(trigger.kind, TriggerKind::Skill);
+        assert_eq!(trigger.query, "now");
+        assert_eq!(trigger.range, 9..13);
+
+        // Embedded path separators do not trigger mid-prompt skills.
+        assert!(detect_trigger("check /usr/local", 16).is_none());
         assert!(detect_trigger("/compact the log", 16).is_none());
         // Mid-token cursor completes the typed half only.
         assert_eq!(detect_trigger("/compact", 4).unwrap().query, "com");
-        // A slash on a later line is still a command position.
-        let trigger = detect_trigger("first\n/rev", 10).expect("line start triggers");
+        // A slash on a later line after content triggers skills, not session commands.
+        let trigger = detect_trigger("first\n/rev", 10).expect("later line slash triggers skill");
+        assert_eq!(trigger.kind, TriggerKind::Skill);
         assert_eq!(trigger.range, 6..10);
     }
 
     #[test]
-    fn at_triggers_on_token_start_only() {
+    fn at_triggers_on_whitespace_cjk_and_after_slash_commands() {
         let trigger = detect_trigger("see @src/ap", 11).expect("token-start @ triggers");
         assert_eq!(trigger.kind, TriggerKind::File);
         assert_eq!(trigger.query, "src/ap");
@@ -881,6 +895,25 @@ mod tests {
 
         let trigger = detect_trigger("@", 1).expect("bare @ triggers");
         assert_eq!(trigger.query, "");
+
+        let trigger = detect_trigger("@/Users/test", 12).expect("absolute @/ triggers");
+        assert_eq!(trigger.kind, TriggerKind::File);
+        assert_eq!(trigger.query, "/Users/test");
+        assert_eq!(trigger.range, 0..12);
+
+        // CJK text without a space before `@` still triggers.
+        let text = "看看@src";
+        let trigger = detect_trigger(text, text.len()).expect("cjk prefix @ triggers");
+        assert_eq!(trigger.kind, TriggerKind::File);
+        assert_eq!(trigger.query, "src");
+        assert_eq!(trigger.range, "看看".len()..text.len());
+
+        // `@` after a slash command on the same line still triggers.
+        let trigger = detect_trigger("/review @src/lib", 16).expect("@ after slash triggers");
+        assert_eq!(trigger.kind, TriggerKind::File);
+        assert_eq!(trigger.query, "src/lib");
+        assert_eq!(trigger.range, 8..16);
+
         assert!(detect_trigger("mail user@host", 14).is_none());
         assert!(detect_trigger("see @src done", 13).is_none());
         // Cursor before the sigil is not inside the token.

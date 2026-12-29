@@ -456,6 +456,260 @@ pub fn set_window_appearance(window: &Window, dark: Option<bool>) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_window_appearance(_: &Window, _: Option<bool>) {}
 
+/// Mouse selection granularity shared by text inputs and transcript selection:
+/// single click selects characters, double click snaps to words, and triple
+/// click snaps to newline-delimited paragraphs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SelectionGranularity {
+    #[default]
+    Character,
+    Word,
+    Paragraph,
+}
+
+/// Clamp a byte offset into `text` and snap it down to a UTF-8 character
+/// boundary so callers handling layout or arithmetic offsets never panic.
+pub fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// Byte range of the newline-delimited logical paragraph containing `offset`,
+/// excluding its trailing `\n`. Shared by triple-click selection across text
+/// inputs and transcript messages.
+pub fn paragraph_range_at(text: &str, offset: usize) -> std::ops::Range<usize> {
+    let offset = clamp_char_boundary(text, offset);
+    let start = text[..offset].rfind('\n').map_or(0, |newline| newline + 1);
+    let end = text[offset..]
+        .find('\n')
+        .map_or(text.len(), |newline| offset + newline);
+    start..end
+}
+
+/// Byte range of the word or token under `offset` for double-click selection.
+///
+/// Only the logical line containing `offset` is tokenized so large files stay
+/// O(line length) and clicking past the end of a line never swallows `\n`.
+/// On macOS this delegates to CoreFoundation's `CFStringTokenizer`
+/// (`kCFStringTokenizerUnitWordBoundary`), matching native macOS word selection
+/// for CJK and script-mixed text; other platforms use Unicode UAX #29 word
+/// boundaries.
+pub fn word_range_at(text: &str, offset: usize) -> std::ops::Range<usize> {
+    let offset = clamp_char_boundary(text, offset);
+    let line_range = paragraph_range_at(text, offset);
+    let line = &text[line_range.clone()];
+    let local_offset = offset - line_range.start;
+    if local_offset >= line.len() {
+        return offset..offset;
+    }
+
+    #[cfg(target_os = "macos")]
+    let local_range = macos_word_range_at(line, local_offset)
+        .unwrap_or_else(|| unicode_word_range_at(line, local_offset));
+
+    #[cfg(not(target_os = "macos"))]
+    let local_range = unicode_word_range_at(line, local_offset);
+
+    (line_range.start + local_range.start)..(line_range.start + local_range.end)
+}
+
+fn unicode_word_range_at(text: &str, offset: usize) -> std::ops::Range<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    text.split_word_bound_indices()
+        .find_map(|(index, segment)| {
+            let range = index..index + segment.len();
+            range.contains(&offset).then_some(range)
+        })
+        .unwrap_or(offset..offset)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_word_range_at(line: &str, offset: usize) -> Option<std::ops::Range<usize>> {
+    use std::ffi::c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_STRING_TOKENIZER_UNIT_WORD_BOUNDARY: usize = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFRange {
+        location: isize,
+        length: isize,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringGetLength(the_string: *const c_void) -> isize;
+        fn CFStringTokenizerCreate(
+            alloc: *const c_void,
+            string: *const c_void,
+            range: CFRange,
+            options: usize,
+            locale: *const c_void,
+        ) -> *const c_void;
+        fn CFStringTokenizerGoToTokenAtIndex(tokenizer: *const c_void, index: isize) -> usize;
+        fn CFStringTokenizerGetCurrentTokenRange(tokenizer: *const c_void) -> CFRange;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct CfRef(*const c_void);
+
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    let utf16_offset = isize::try_from(line[..offset].encode_utf16().count()).ok()?;
+    let byte_len = isize::try_from(line.len()).ok()?;
+
+    let cf_string = unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            line.as_ptr(),
+            byte_len,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    };
+    if cf_string.is_null() {
+        return None;
+    }
+    let cf_string = CfRef(cf_string);
+
+    let utf16_len = unsafe { CFStringGetLength(cf_string.0) };
+    if utf16_offset >= utf16_len {
+        return None;
+    }
+
+    let tokenizer = unsafe {
+        CFStringTokenizerCreate(
+            std::ptr::null(),
+            cf_string.0,
+            CFRange {
+                location: 0,
+                length: utf16_len,
+            },
+            K_CF_STRING_TOKENIZER_UNIT_WORD_BOUNDARY,
+            std::ptr::null(),
+        )
+    };
+    if tokenizer.is_null() {
+        return None;
+    }
+    let tokenizer = CfRef(tokenizer);
+
+    let token_type = unsafe { CFStringTokenizerGoToTokenAtIndex(tokenizer.0, utf16_offset) };
+    if token_type == 0 {
+        return None;
+    }
+    let token_range = unsafe { CFStringTokenizerGetCurrentTokenRange(tokenizer.0) };
+    if token_range.location < 0 || token_range.length <= 0 {
+        return None;
+    }
+
+    let start_u16 = usize::try_from(token_range.location).ok()?;
+    let end_u16 = usize::try_from(token_range.location.checked_add(token_range.length)?).ok()?;
+    utf8_range_from_utf16(line, start_u16, end_u16)
+}
+
+#[cfg(target_os = "macos")]
+fn utf8_range_from_utf16(
+    text: &str,
+    start_u16: usize,
+    end_u16: usize,
+) -> Option<std::ops::Range<usize>> {
+    if start_u16 > end_u16 {
+        return None;
+    }
+    let mut u16_pos = 0;
+    let mut start_byte = (start_u16 == 0).then_some(0);
+    let mut end_byte = (end_u16 == 0).then_some(0);
+    for (byte_idx, ch) in text.char_indices() {
+        if start_byte.is_none() && u16_pos == start_u16 {
+            start_byte = Some(byte_idx);
+        }
+        u16_pos += ch.len_utf16();
+        if end_byte.is_none() && u16_pos == end_u16 {
+            end_byte = Some(byte_idx + ch.len_utf8());
+            break;
+        }
+    }
+    if start_byte.is_none() && u16_pos == start_u16 {
+        start_byte = Some(text.len());
+    }
+    if end_byte.is_none() && u16_pos == end_u16 {
+        end_byte = Some(text.len());
+    }
+    let start = start_byte?;
+    let end = end_byte?;
+    (start <= end && end <= text.len()).then_some(start..end)
+}
+
+#[cfg(test)]
+mod text_boundary_tests {
+    use super::{paragraph_range_at, word_range_at};
+
+    #[test]
+    fn word_and_paragraph_ranges_handle_unicode_and_line_breaks() {
+        let text = "hello,  world 👋\nsecond line";
+
+        assert_eq!(&text[word_range_at(text, 1)], "hello");
+        assert_eq!(&text[word_range_at(text, 5)], ",");
+        assert_eq!(&text[word_range_at(text, 6)], "  ");
+        assert_eq!(&text[word_range_at(text, 9)], "world");
+        assert_eq!(&text[word_range_at(text, 14)], "👋");
+        // Clicking at a line break or past the end does not swallow `\n`.
+        let newline = text.find('\n').unwrap();
+        assert_eq!(word_range_at(text, newline), newline..newline);
+        assert_eq!(word_range_at(text, text.len()), text.len()..text.len());
+
+        // Mid-UTF-8 byte offsets snap down rather than panicking.
+        let accented = "héllo wörld";
+        assert_eq!(&accented[word_range_at(accented, 2)], "héllo");
+
+        assert_eq!(&text[paragraph_range_at(text, 0)], "hello,  world 👋");
+        assert_eq!(&text[paragraph_range_at(text, newline)], "hello,  world 👋");
+        assert_eq!(&text[paragraph_range_at(text, newline + 1)], "second line");
+        assert_eq!(&text[paragraph_range_at(text, text.len())], "second line");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_word_ranges_segment_cjk_words_natively() {
+        let text = "深度研究一下代码，帮我看下客户端聊天输入框";
+        let range = word_range_at(text, 0);
+        let first_word = &text[range.clone()];
+        assert!(
+            first_word.chars().count() >= 2 && first_word.len() < text.len(),
+            "expected a multi-character CJK word rather than a single char or whole sentence, got {first_word:?}"
+        );
+        // Clicking the second character of that word selects the same word.
+        let second_char = first_word.chars().next().unwrap().len_utf8();
+        assert_eq!(word_range_at(text, second_char), range);
+
+        // Mixed CJK + ASCII keeps each script token separate.
+        let mixed = "中文English测试123";
+        let en_start = mixed.find("English").unwrap();
+        assert_eq!(&mixed[word_range_at(mixed, en_start + 2)], "English");
+        let num_start = mixed.find("123").unwrap();
+        assert_eq!(&mixed[word_range_at(mixed, num_start)], "123");
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::parse_boolean_setting;

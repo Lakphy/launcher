@@ -45,7 +45,8 @@ use super::parser::{
     InlineRun, ListItem, TableAlign, TopBlock,
 };
 use super::selection::{
-    RegisteredText, SelectionRegistry, SelectionState, TextKey, line_range, word_range,
+    RegisteredText, SelectionGranularity, SelectionRegistry, SelectionState, TextKey, line_range,
+    word_range,
 };
 use super::veil::{RowVeil, apply_veil};
 use crate::theme::Theme;
@@ -1992,15 +1993,17 @@ pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection)
                         Ok(offset) | Err(offset) => offset,
                     };
                     match event.click_count {
-                        2 => selection.begin_with_span(
+                        2 => selection.begin_with_granularity(
                             entry.key.clone(),
                             entry.text.clone(),
                             word_range(&entry.text, offset),
+                            SelectionGranularity::Word,
                         ),
-                        count if count >= 3 => selection.begin_with_span(
+                        count if count >= 3 => selection.begin_with_granularity(
                             entry.key.clone(),
                             entry.text.clone(),
                             line_range(&entry.text, offset),
+                            SelectionGranularity::Paragraph,
                         ),
                         _ => selection.begin(entry.key.clone(), offset),
                     }
@@ -2033,18 +2036,26 @@ pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection)
                 selection
                     .anchor()
                     .cloned()
-                    .and_then(|key| selection.drag_anchor(&key).map(|offset| (key, offset)))
-                    .and_then(|(key, offset)| registry.position(&key).map(|index| (index, offset)))
+                    .and_then(|key| {
+                        selection
+                            .drag_state(&key)
+                            .map(|(range, granularity)| (key, range, granularity))
+                    })
+                    .and_then(|(key, range, granularity)| {
+                        registry
+                            .position(&key)
+                            .map(|index| (index, range, granularity))
+                    })
             };
             // The anchor scrolling out of the frame keeps the existing spans
             // rather than collapsing the selection.
-            let Some((anchor_index, anchor_offset)) = anchor else {
+            let Some((anchor_index, anchor_range, granularity)) = anchor else {
                 return;
             };
             let Some(head) = registry_point(&registry, event.position) else {
                 return;
             };
-            let spans = registry.resolve((anchor_index, anchor_offset), head);
+            let spans = registry.resolve_granularity(anchor_index, anchor_range, head, granularity);
             drop(registry);
             if state.selection.borrow_mut().set_spans(spans) {
                 window.refresh();

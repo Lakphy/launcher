@@ -84,6 +84,7 @@ pub struct FileEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TriggerKind {
     Command,
+    Skill,
     File,
 }
 
@@ -96,27 +97,26 @@ pub struct Trigger {
     pub range: Range<usize>,
 }
 
+/// Whether the character immediately before `@` allows starting a file mention.
+/// Email local-parts end in ASCII `[A-Za-z0-9._%+-]`, whereas whitespace,
+/// CJK characters, and opening punctuation cleanly delimit an `@` mention.
+pub fn is_mention_boundary_before(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+'))
+}
+
 /// The trigger at `cursor`, if the text under it is one.
 ///
-/// A slash command must be the first token of its line — `/` mid-sentence is
-/// prose. An `@` mention starts at any whitespace boundary, so `see @src/` in
-/// the middle of a prompt still completes, while `user@host` does not: its `@`
-/// is inside a token, not at the start of one.
+/// A `/` at the start of the composer (only whitespace before it) triggers full
+/// slash commands + skills ([`TriggerKind::Command`]). A `/` after existing
+/// content (at a whitespace boundary, without embedded `/` path separators)
+/// triggers inline skills ([`TriggerKind::Skill`]).
+///
+/// An `@` mention triggers at the start of a token or after any non-email
+/// boundary character (whitespace, CJK text, punctuation), so `see @src/`,
+/// `/review @src/`, and `看看@/Users` all complete while `user@host` does not.
 pub fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
     let cursor = cursor.min(text.len());
     if !text.is_char_boundary(cursor) {
-        return None;
-    }
-    let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
-    let line_prefix = &text[line_start..cursor];
-    if let Some(query) = line_prefix.strip_prefix('/') {
-        if !query.chars().any(char::is_whitespace) {
-            return Some(Trigger {
-                kind: TriggerKind::Command,
-                query: query.to_owned(),
-                range: line_start..cursor,
-            });
-        }
         return None;
     }
 
@@ -126,11 +126,41 @@ pub fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
             index + text[index..].chars().next().unwrap().len_utf8()
         });
     let token = &text[token_start..cursor];
-    let query = token.strip_prefix('@')?;
+
+    if let Some(query) = token.strip_prefix('/') {
+        let at_prompt_start = text[..token_start].trim().is_empty();
+        if at_prompt_start {
+            return Some(Trigger {
+                kind: TriggerKind::Command,
+                query: query.to_owned(),
+                range: token_start..cursor,
+            });
+        }
+        if !query.contains('/') {
+            return Some(Trigger {
+                kind: TriggerKind::Skill,
+                query: query.to_owned(),
+                range: token_start..cursor,
+            });
+        }
+        return None;
+    }
+
+    let rel_at = token.rfind('@')?;
+    let at_pos = token_start + rel_at;
+    let boundary_ok = at_pos == 0
+        || text[..at_pos]
+            .chars()
+            .next_back()
+            .is_some_and(is_mention_boundary_before);
+    if !boundary_ok {
+        return None;
+    }
+    let query = &text[at_pos + 1..cursor];
     Some(Trigger {
         kind: TriggerKind::File,
         query: query.to_owned(),
-        range: token_start..cursor,
+        range: at_pos..cursor,
     })
 }
 
@@ -263,19 +293,24 @@ pub fn resolved_submission(
     prompt: &str,
     commands: &[SlashCommand],
 ) -> Option<String> {
-    if let Some(skill) = resolved_skill_submission(provider, prompt, commands) {
-        return Some(skill);
+    let expanded = prompt.strip_prefix('/').and_then(|invocation| {
+        let (name, args) = invocation
+            .split_once(char::is_whitespace)
+            .map_or((invocation, ""), |(name, args)| (name, args.trim()));
+        let command = commands.iter().find(|command| command.name == name)?;
+        let template = command.template.as_deref()?;
+        Some(expand_command_template(template, args))
+    });
+    match expanded {
+        Some(text) => Some(resolved_skill_submission(provider, &text, commands).unwrap_or(text)),
+        None => resolved_skill_submission(provider, prompt, commands),
     }
-    let invocation = prompt.strip_prefix('/')?;
-    let (name, args) = invocation
-        .split_once(char::is_whitespace)
-        .map_or((invocation, ""), |(name, args)| (name, args.trim()));
-    let command = commands.iter().find(|command| command.name == name)?;
-    let template = command.template.as_deref()?;
-    Some(expand_command_template(template, args))
 }
 
 /// Resolve only provider-native skill syntax, without expanding templates.
+///
+/// Matches `/skill-name` both at the beginning of the prompt and mid-prompt at
+/// whitespace boundaries so inline skill tags work across providers.
 pub fn resolved_skill_submission(
     provider: ProviderKind,
     prompt: &str,
@@ -287,19 +322,42 @@ pub fn resolved_skill_submission(
     ) {
         return None;
     }
-    let invocation = prompt.strip_prefix('/')?;
-    let name = invocation
-        .split_once(char::is_whitespace)
-        .map_or(invocation, |(name, _)| name);
-    if !commands
-        .iter()
-        .any(|command| command.name == name && command.scope == CommandScope::Skill)
-    {
-        return None;
+    let mut out = String::with_capacity(prompt.len() + 8);
+    let mut changed = false;
+    let mut cursor = 0;
+    while cursor < prompt.len() {
+        let Some(ws_rel) = prompt[cursor..].find(|c: char| !c.is_whitespace()) else {
+            out.push_str(&prompt[cursor..]);
+            break;
+        };
+        let token_start = cursor + ws_rel;
+        out.push_str(&prompt[cursor..token_start]);
+        let token_end = prompt[token_start..]
+            .find(char::is_whitespace)
+            .map_or(prompt.len(), |idx| token_start + idx);
+        let token = &prompt[token_start..token_end];
+        if let Some(name) = token.strip_prefix('/')
+            && !name.is_empty()
+            && commands
+                .iter()
+                .any(|command| command.name == name && command.scope == CommandScope::Skill)
+        {
+            match provider {
+                ProviderKind::Codex | ProviderKind::Fx => {
+                    out.push('$');
+                    out.push_str(name);
+                }
+                ProviderKind::Pi | ProviderKind::OhMyPi => {
+                    out.push_str("/skill:");
+                    out.push_str(name);
+                }
+                _ => unreachable!("non-native skill providers returned above"),
+            }
+            changed = true;
+        } else {
+            out.push_str(token);
+        }
+        cursor = token_end;
     }
-    Some(match provider {
-        ProviderKind::Codex | ProviderKind::Fx => format!("${invocation}"),
-        ProviderKind::Pi | ProviderKind::OhMyPi => format!("/skill:{invocation}"),
-        _ => unreachable!("non-native skill providers returned above"),
-    })
+    changed.then_some(out)
 }

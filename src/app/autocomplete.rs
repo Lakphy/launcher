@@ -19,9 +19,10 @@ use std::rc::Rc;
 use gpui::{Anchor, App, Bounds, HighlightStyle, Pixels, StyledText, anchored, deferred};
 use nucleo_matcher::Matcher;
 
+use crate::app::host_picker::HostPickerMode;
 use crate::composer_complete::{
-    self, FILE_INDEX_CAP, FileEntry, Scored, SlashCommand, Trigger, TriggerKind,
-    highlight_byte_ranges,
+    self, CommandScope, FILE_INDEX_CAP, FILTER_CAP, FileEntry, Scored, SlashCommand, Trigger,
+    TriggerKind, highlight_byte_ranges, is_mention_boundary_before,
 };
 use crate::platform::key_binding;
 use crate::ui::menu::{ConfirmEntry, DismissMenu, SelectNextEntry, SelectPreviousEntry};
@@ -32,12 +33,129 @@ use super::*;
 /// Key context the composer card declares while the popup is open.
 const AUTOCOMPLETE_CONTEXT: &str = "ComposerAutocomplete > TextInput";
 const AUTOCOMPLETE_LOADING_CONTEXT: &str = "ComposerAutocompleteLoading > TextInput";
+const MENTION_DIR_CACHE_CAP: usize = 32;
+const MENTION_DIR_PAGE_LIMIT: usize = 500;
 
 /// Prefetch for a mention anywhere in the draft. Moving the caret into an
 /// earlier token need not produce another edit, and email addresses are common.
 fn has_file_mention(text: &str) -> bool {
-    text.match_indices('@')
-        .any(|(index, _)| index == 0 || text[..index].ends_with(char::is_whitespace))
+    text.match_indices('@').any(|(index, _)| {
+        index == 0
+            || text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(is_mention_boundary_before)
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FileMentionMode {
+    Relative,
+    Absolute {
+        dir: PathBuf,
+        filter: String,
+        show_hidden: bool,
+    },
+}
+
+fn parse_file_mention_query(query: &str) -> FileMentionMode {
+    if query.starts_with('/') {
+        let last_slash = query.rfind('/').unwrap_or(0);
+        let dir_str = if last_slash == 0 {
+            "/"
+        } else {
+            &query[..last_slash]
+        };
+        let filter = &query[last_slash + 1..];
+        return FileMentionMode::Absolute {
+            dir: PathBuf::from(dir_str),
+            filter: filter.to_owned(),
+            show_hidden: filter.starts_with('.'),
+        };
+    }
+    if query == "~" || query.starts_with("~/") {
+        let (dir_str, filter) = if query == "~" || query == "~/" {
+            ("~", "")
+        } else {
+            let last_slash = query.rfind('/').unwrap_or(1);
+            (&query[..last_slash], &query[last_slash + 1..])
+        };
+        return FileMentionMode::Absolute {
+            dir: PathBuf::from(dir_str),
+            filter: filter.to_owned(),
+            show_hidden: filter.starts_with('.'),
+        };
+    }
+    FileMentionMode::Relative
+}
+
+#[derive(Clone)]
+pub(super) struct MentionDirListing {
+    pub(super) resolved_dir: PathBuf,
+    pub(super) entries: Vec<FileEntry>,
+    pub(super) truncated: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum MentionDirState {
+    Loading,
+    Ready(MentionDirListing),
+    Failed(String),
+}
+
+fn filter_directory_entries(
+    entries: &[FileEntry],
+    filter: &str,
+    matcher: &mut Matcher,
+) -> Vec<Scored<FileEntry>> {
+    if filter.trim().is_empty() {
+        return entries
+            .iter()
+            .take(FILTER_CAP)
+            .cloned()
+            .map(|item| Scored {
+                item,
+                positions: Vec::new(),
+            })
+            .collect();
+    }
+    let basenames: Vec<FileEntry> = entries
+        .iter()
+        .map(|entry| {
+            let trimmed = entry.path.trim_end_matches('/');
+            let name_start = trimmed.rfind('/').map_or(0, |index| index + 1);
+            FileEntry {
+                path: entry.path[name_start..].to_owned(),
+                is_dir: entry.is_dir,
+            }
+        })
+        .collect();
+    let matched = composer_complete::filter_files(&basenames, filter, matcher);
+    matched
+        .into_iter()
+        .filter_map(|scored| {
+            let full = entries
+                .iter()
+                .find(|entry| {
+                    let trimmed = entry.path.trim_end_matches('/');
+                    let name_start = trimmed.rfind('/').map_or(0, |index| index + 1);
+                    entry.path[name_start..] == scored.item.path && entry.is_dir == scored.item.is_dir
+                })?
+                .clone();
+            let trimmed = full.path.trim_end_matches('/');
+            let name_start = trimmed.rfind('/').map_or(0, |index| index + 1);
+            let char_offset = full.path[..name_start].chars().count() as u32;
+            let positions = scored
+                .positions
+                .into_iter()
+                .map(|pos| pos + char_offset)
+                .collect();
+            Some(Scored {
+                item: full,
+                positions,
+            })
+        })
+        .collect()
 }
 
 /// Bind the popup's keys. Must run after [`crate::input::init`]: `enter` and
@@ -70,7 +188,14 @@ pub fn init(cx: &mut App) {
 
 pub(super) enum AutocompleteRow {
     Command(Scored<SlashCommand>),
-    File(Scored<FileEntry>),
+    File {
+        scored: Scored<FileEntry>,
+        drill_into_dir: bool,
+    },
+    BrowseFiles {
+        absolute: bool,
+        initial_dir: Option<PathBuf>,
+    },
 }
 
 /// Filter results for one (kind, query, source generation) — the popup's rows
@@ -270,9 +395,11 @@ impl Launcher {
             && !has_file_mention(self.composer.read(cx).content(cx))
         {
             self.clear_mention_file_index();
+            self.sync_composer_semantic_tags(cx);
             return;
         }
         self.refresh_mention_files(project_path, cx);
+        self.sync_composer_semantic_tags(cx);
     }
 
     fn clear_mention_file_index(&mut self) {
@@ -284,13 +411,111 @@ impl Launcher {
     }
 
     pub(super) fn prepare_file_mentions(&mut self, cx: &mut Context<Self>) {
+        let (content, cursor) = {
+            let input = self.composer.read(cx);
+            (input.content(cx).to_owned(), input.cursor(cx))
+        };
+        if let Some(trigger) = composer_complete::detect_trigger(&content, cursor)
+            && trigger.kind == TriggerKind::File
+            && let FileMentionMode::Absolute {
+                dir, show_hidden, ..
+            } = parse_file_mention_query(&trigger.query)
+        {
+            self.prepare_mention_dir(dir, show_hidden, cx);
+        }
         if self.mention_file_index_path.is_none()
             && !self.mention_file_index_loading
-            && has_file_mention(self.composer.read(cx).content(cx))
+            && has_file_mention(&content)
             && let Some(path) = self.selected_workspace_path().map(Path::to_owned)
         {
             self.refresh_mention_files(path, cx);
         }
+    }
+
+    fn prepare_mention_dir(&mut self, dir: PathBuf, show_hidden: bool, cx: &mut Context<Self>) {
+        let key = (dir.clone(), show_hidden);
+        if self.mention_dirs.contains_key(&key) {
+            return;
+        }
+        if self.mention_dirs.len() >= MENTION_DIR_CACHE_CAP
+            && let Some(evict) = self
+                .mention_dirs
+                .keys()
+                .find(|existing| **existing != key)
+                .cloned()
+        {
+            self.mention_dirs.remove(&evict);
+        }
+        self.mention_dirs
+            .insert(key.clone(), MentionDirState::Loading);
+        self.mention_dirs_generation = self.mention_dirs_generation.wrapping_add(1);
+        self.composer_autocomplete.results.borrow_mut().take();
+
+        let origin = self.server.applied_connection();
+        cx.spawn(async move |launcher, cx| {
+            let client = origin.client.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let workspace = launcher_client::WorkspaceClient::new(client);
+                    match workspace.request(
+                        launcher_client::WorkspaceOperation::BrowseDirectoryPage {
+                            path: Some(dir),
+                            query: String::new(),
+                            hidden: show_hidden,
+                            directories_only: false,
+                            cursor: None,
+                            limit: MENTION_DIR_PAGE_LIMIT,
+                        },
+                    ) {
+                        Ok(launcher_client::WorkspaceResult::DirectoryPage {
+                            path,
+                            entries,
+                            next_cursor,
+                            ..
+                        }) => {
+                            let entries = entries
+                                .into_iter()
+                                .map(|entry| {
+                                    let mut full = entry.absolute_path.to_string_lossy().into_owned();
+                                    if entry.is_dir && !full.ends_with('/') {
+                                        full.push('/');
+                                    }
+                                    FileEntry {
+                                        path: full,
+                                        is_dir: entry.is_dir,
+                                    }
+                                })
+                                .collect();
+                            Ok(MentionDirListing {
+                                resolved_dir: path,
+                                entries,
+                                truncated: next_cursor.is_some(),
+                            })
+                        }
+                        Ok(_) => Err("unexpected daemon response for directory listing".to_owned()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                })
+                .await;
+            launcher
+                .update(cx, |launcher, cx| {
+                    if !launcher.server.accepts(&origin) {
+                        return;
+                    }
+                    let state = match result {
+                        Ok(listing) => MentionDirState::Ready(listing),
+                        Err(error) => MentionDirState::Failed(error),
+                    };
+                    launcher.mention_dirs.insert(key, state);
+                    launcher.mention_dirs_generation =
+                        launcher.mention_dirs_generation.wrapping_add(1);
+                    launcher.composer_autocomplete.results.borrow_mut().take();
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     fn refresh_mention_files(&mut self, project_path: PathBuf, cx: &mut Context<Self>) {
@@ -413,7 +638,11 @@ impl Launcher {
                 .invalidate(&(provider, path.clone(), binary_override));
             self.mention_files.invalidate(&path);
         }
+        self.mention_dirs.clear();
+        self.mention_dirs_generation = self.mention_dirs_generation.wrapping_add(1);
+        self.composer_autocomplete.results.borrow_mut().take();
         self.refresh_composer_sources(cx);
+        self.prepare_file_mentions(cx);
     }
 
     /// The trigger under the composer's caret, reconciled with the popup's
@@ -444,9 +673,18 @@ impl Launcher {
     /// The filtered rows for `trigger`, shared by the popup body, the keyboard
     /// cursor and `enter` so an index always means the same row everywhere.
     fn autocomplete_rows(&self, trigger: &Trigger) -> Rc<Vec<AutocompleteRow>> {
+        let file_mode = (trigger.kind == TriggerKind::File)
+            .then(|| parse_file_mention_query(&trigger.query));
         let (generation, git) = match trigger.kind {
-            TriggerKind::Command => (self.slash_command_index_generation, self.git_commands()),
-            TriggerKind::File => (self.mention_file_index_generation, GitCommands::default()),
+            TriggerKind::Command | TriggerKind::Skill => {
+                (self.slash_command_index_generation, self.git_commands())
+            }
+            TriggerKind::File => match &file_mode {
+                Some(FileMentionMode::Absolute { .. }) => {
+                    (self.mention_dirs_generation, GitCommands::default())
+                }
+                _ => (self.mention_file_index_generation, GitCommands::default()),
+            },
         };
         {
             let memo = self.composer_autocomplete.results.borrow();
@@ -470,14 +708,73 @@ impl Launcher {
             .filter(|scored| git.includes(&scored.item))
             .map(AutocompleteRow::Command)
             .collect::<Vec<_>>(),
-            TriggerKind::File => composer_complete::filter_files(
-                &self.mention_file_index,
-                &trigger.query,
-                &mut matcher,
-            )
-            .into_iter()
-            .map(AutocompleteRow::File)
-            .collect(),
+            TriggerKind::Skill => {
+                let skills: Vec<SlashCommand> = self
+                    .slash_command_index
+                    .iter()
+                    .filter(|cmd| cmd.scope == CommandScope::Skill)
+                    .cloned()
+                    .collect();
+                composer_complete::filter_commands(&skills, &trigger.query, &mut matcher)
+                    .into_iter()
+                    .map(AutocompleteRow::Command)
+                    .collect::<Vec<_>>()
+            }
+            TriggerKind::File => match file_mode {
+                Some(FileMentionMode::Absolute {
+                    dir,
+                    filter,
+                    show_hidden,
+                }) => {
+                    let (mut rows, loading_dir, initial_dir) =
+                        match self.mention_dirs.get(&(dir.clone(), show_hidden)) {
+                            Some(MentionDirState::Ready(listing)) => (
+                                filter_directory_entries(&listing.entries, &filter, &mut matcher)
+                                    .into_iter()
+                                    .map(|scored| AutocompleteRow::File {
+                                        scored,
+                                        drill_into_dir: true,
+                                    })
+                                    .collect::<Vec<_>>(),
+                                false,
+                                Some(listing.resolved_dir.clone()),
+                            ),
+                            Some(MentionDirState::Loading) => (Vec::new(), true, None),
+                            Some(MentionDirState::Failed(_)) | None => (
+                                Vec::new(),
+                                false,
+                                self.selected_workspace_path().map(Path::to_owned),
+                            ),
+                        };
+                    if rows.is_empty() && !loading_dir {
+                        rows.push(AutocompleteRow::BrowseFiles {
+                            absolute: true,
+                            initial_dir,
+                        });
+                    }
+                    rows
+                }
+                _ => {
+                    let mut rows = composer_complete::filter_files(
+                        &self.mention_file_index,
+                        &trigger.query,
+                        &mut matcher,
+                    )
+                    .into_iter()
+                    .map(|scored| AutocompleteRow::File {
+                        scored,
+                        drill_into_dir: false,
+                    })
+                    .collect::<Vec<_>>();
+                    if rows.is_empty() && !self.mention_file_index_loading {
+                        rows.push(AutocompleteRow::BrowseFiles {
+                            absolute: false,
+                            initial_dir: self.selected_workspace_path().map(Path::to_owned),
+                        });
+                    }
+                    rows
+                }
+            },
         };
         let rows = Rc::new(rows);
         *self.composer_autocomplete.results.borrow_mut() = Some(ResultsMemo {
@@ -488,6 +785,68 @@ impl Launcher {
             rows: rows.clone(),
         });
         rows
+    }
+
+    fn open_mention_host_picker(
+        &mut self,
+        trigger_range: std::ops::Range<usize>,
+        absolute: bool,
+        initial_dir: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_autocomplete.dismissed.set(true);
+        let owner = self.selected_composer_draft_key();
+        let start_dir = initial_dir.or_else(|| self.selected_workspace_path().map(Path::to_owned));
+        let mut pending_range = Some(trigger_range);
+        self.pick_host_path_with_kind(
+            HostPickerMode::Attachment,
+            start_dir,
+            cx,
+            move |this, picked_path, is_dir, cx| {
+                if this.selected_composer_draft_key() != owner {
+                    return;
+                }
+                let mut formatted = if !absolute
+                    && let Some(workspace) = this.selected_workspace_path()
+                    && let Ok(rel) = picked_path.strip_prefix(workspace)
+                    && !rel.as_os_str().is_empty()
+                {
+                    rel.to_string_lossy().replace('\\', "/")
+                } else {
+                    picked_path.to_string_lossy().into_owned()
+                };
+                if is_dir && !formatted.ends_with('/') && !formatted.ends_with('\\') {
+                    formatted.push('/');
+                }
+                let replace_range = pending_range.take().and_then(|range| {
+                    let content = this.composer.read(cx).content(cx);
+                    (range.start <= range.end
+                        && range.end <= content.len()
+                        && content.is_char_boundary(range.start)
+                        && content.is_char_boundary(range.end))
+                    .then_some(range)
+                });
+                if formatted.chars().any(char::is_whitespace) {
+                    if let Some(range) = replace_range {
+                        this.composer.update(cx, |input, cx| {
+                            input.replace_range(range, "", cx);
+                        });
+                    }
+                    this.insert_source(super::composer::paths::Source::Host(picked_path), cx);
+                } else {
+                    let insert = format!("@{formatted} ");
+                    this.composer.update(cx, |input, cx| {
+                        if let Some(range) = replace_range {
+                            input.replace_range(range, &insert, cx);
+                        } else {
+                            let cursor = input.cursor(cx);
+                            input.replace_range(cursor..cursor, &insert, cx);
+                        }
+                    });
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub(super) fn move_autocomplete_highlight(
@@ -532,23 +891,57 @@ impl Launcher {
         let Some(row) = rows.get(index) else {
             return;
         };
-        let insert = match row {
-            AutocompleteRow::Command(scored) => {
-                let composer_text = composer_complete::command_composer_text(&scored.item);
-                format!("{composer_text} ")
-            }
-            AutocompleteRow::File(scored) => format!("@{} ", scored.item.path),
-        };
-        if matches!(row, AutocompleteRow::Command(_)) {
-            let mut submission = self.composer.read(cx).content(cx).to_owned();
-            submission.replace_range(trigger.range.clone(), &insert);
-            if self.execute_local_composer_command(&submission, true, cx) {
+        match row {
+            AutocompleteRow::BrowseFiles {
+                absolute,
+                initial_dir,
+            } => {
+                self.open_mention_host_picker(
+                    trigger.range,
+                    *absolute,
+                    initial_dir.clone(),
+                    cx,
+                );
                 return;
             }
+            AutocompleteRow::Command(scored) => {
+                let composer_text = composer_complete::command_composer_text(&scored.item);
+                let insert = format!("{composer_text} ");
+                if trigger.kind == TriggerKind::Command {
+                    let mut submission = self.composer.read(cx).content(cx).to_owned();
+                    submission.replace_range(trigger.range.clone(), &insert);
+                    if self.execute_local_composer_command(&submission, true, cx) {
+                        return;
+                    }
+                }
+                self.composer.update(cx, |input, cx| {
+                    input.replace_range(trigger.range.clone(), &insert, cx);
+                });
+            }
+            AutocompleteRow::File {
+                scored,
+                drill_into_dir,
+            } => {
+                if *drill_into_dir && scored.item.is_dir {
+                    let insert = format!("@{}", scored.item.path);
+                    self.composer.update(cx, |input, cx| {
+                        input.replace_range(trigger.range.clone(), &insert, cx);
+                    });
+                    self.prepare_file_mentions(cx);
+                } else if *drill_into_dir && scored.item.path.chars().any(char::is_whitespace) {
+                    let picked = PathBuf::from(scored.item.path.trim_end_matches('/'));
+                    self.composer.update(cx, |input, cx| {
+                        input.replace_range(trigger.range.clone(), "", cx);
+                    });
+                    self.insert_source(super::composer::paths::Source::Host(picked), cx);
+                } else {
+                    let insert = format!("@{} ", scored.item.path);
+                    self.composer.update(cx, |input, cx| {
+                        input.replace_range(trigger.range.clone(), &insert, cx);
+                    });
+                }
+            }
         }
-        self.composer.update(cx, |input, cx| {
-            input.replace_range(trigger.range.clone(), &insert, cx);
-        });
         cx.notify();
     }
 
@@ -566,13 +959,35 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let trigger = self.composer_trigger(window, cx)?;
+        let file_mode = (trigger.kind == TriggerKind::File)
+            .then(|| parse_file_mention_query(&trigger.query));
         let rows = self.autocomplete_rows(&trigger);
-        let loading = match trigger.kind {
-            TriggerKind::Command => self.slash_command_index_loading,
-            TriggerKind::File => self.mention_file_index_loading,
+        let (loading, abs_error, abs_resolved_dir, abs_truncated) = match trigger.kind {
+            TriggerKind::Command | TriggerKind::Skill => {
+                (self.slash_command_index_loading, None, None, false)
+            }
+            TriggerKind::File => match &file_mode {
+                Some(FileMentionMode::Absolute {
+                    dir, show_hidden, ..
+                }) => match self.mention_dirs.get(&(dir.clone(), *show_hidden)) {
+                    Some(MentionDirState::Loading) => (true, None, None, false),
+                    Some(MentionDirState::Ready(listing)) => (
+                        false,
+                        None,
+                        Some(listing.resolved_dir.clone()),
+                        listing.truncated,
+                    ),
+                    Some(MentionDirState::Failed(err)) => {
+                        (false, Some(err.clone()), None, false)
+                    }
+                    None => (false, None, None, false),
+                },
+                _ => (self.mention_file_index_loading, None, None, false),
+            },
         };
         let at_limit = trigger.kind == TriggerKind::File
             && !loading
+            && matches!(file_mode, Some(FileMentionMode::Relative))
             && self.mention_file_index.len() >= FILE_INDEX_CAP;
         if rows.is_empty() && !loading && !at_limit {
             return None;
@@ -587,6 +1002,25 @@ impl Launcher {
             .get()
             .min(rows.len().saturating_sub(1));
 
+        let header = self.render_autocomplete_header(
+            &trigger,
+            file_mode.as_ref(),
+            abs_resolved_dir.as_deref(),
+            &theme,
+        );
+
+        let only_browse_row = rows.len() == 1
+            && matches!(rows.first(), Some(AutocompleteRow::BrowseFiles { .. }));
+        let show_browse_footer = trigger.kind == TriggerKind::File && !only_browse_row;
+        let browse_footer_absolute = matches!(file_mode, Some(FileMentionMode::Absolute { .. }));
+        let browse_footer_dir = match &file_mode {
+            Some(FileMentionMode::Absolute { .. }) => {
+                abs_resolved_dir.clone().or_else(|| self.selected_workspace_path().map(Path::to_owned))
+            }
+            _ => self.selected_workspace_path().map(Path::to_owned),
+        };
+        let trigger_range_for_footer = trigger.range.clone();
+
         let mut list = div()
             .id("composer-autocomplete-list")
             .flex_1()
@@ -594,7 +1028,7 @@ impl Launcher {
             .overflow_y_scroll()
             .track_scroll(&self.composer_autocomplete.scroll)
             .p(px(4.0));
-        if rows.is_empty() && loading {
+        if loading && (rows.is_empty() || only_browse_row) {
             list = list.child(
                 div()
                     .h(px(30.0))
@@ -608,6 +1042,17 @@ impl Launcher {
                     .child(tr!("composer.loading_suggestions")),
             );
         } else {
+            if let Some(error) = abs_error {
+                list = list.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_size(tokens::font::caption())
+                        .text_color(theme.text_tertiary)
+                        .truncate()
+                        .child(error),
+                );
+            }
             for (index, row) in rows.iter().enumerate() {
                 list = list.child(self.render_autocomplete_row(index, row, highlight, &theme, cx));
             }
@@ -623,7 +1068,7 @@ impl Launcher {
                         div()
                             .occlude()
                             .w(card_bounds.size.width)
-                            .max_h(px(302.0))
+                            .max_h(px(328.0))
                             .rounded(tokens::radius::md())
                             .border_1()
                             .border_color(theme.border_strong)
@@ -634,18 +1079,73 @@ impl Launcher {
                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                 this.dismiss_autocomplete(cx);
                             }))
+                            .child(header)
                             .when(!rows.is_empty() || loading, |popup| popup.child(list))
-                            .when(at_limit, |popup| {
+                            .when(at_limit || abs_truncated, |popup| {
                                 popup.child(
                                     div()
                                         .flex_none()
                                         .px(px(12.0))
-                                        .py(px(6.0))
-                                        .text_size(tokens::font::subhead())
-                                        .text_color(theme.text_secondary)
-                                        .child(tr!(
-                                            "composer.file_index_limit",
-                                            count = FILE_INDEX_CAP
+                                        .py(px(5.0))
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .text_size(tokens::font::caption())
+                                        .text_color(theme.text_tertiary)
+                                        .child(if abs_truncated {
+                                            tr!(
+                                                "composer.file_index_limit",
+                                                count = MENTION_DIR_PAGE_LIMIT
+                                            )
+                                        } else {
+                                            tr!(
+                                                "composer.file_index_limit",
+                                                count = FILE_INDEX_CAP
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(show_browse_footer, |popup| {
+                                let palette = theme.tag_palette(crate::theme::TagTone::Mention);
+                                popup.child(
+                                    div()
+                                        .id("composer-autocomplete-browse-footer")
+                                        .flex_none()
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.surface)
+                                        .hover(|s| s.bg(theme.overlay))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_mention_host_picker(
+                                                    trigger_range_for_footer.clone(),
+                                                    browse_footer_absolute,
+                                                    browse_footer_dir.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(icon("icons/folder-open.svg", 12.5, palette.icon))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(tokens::font::caption())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_secondary)
+                                                .child(tr!("composer.browse_any_path")),
+                                        )
+                                        .child(icon(
+                                            "icons/chevron-right.svg",
+                                            11.0,
+                                            theme.text_ghost,
                                         )),
                                 )
                             }),
@@ -655,6 +1155,107 @@ impl Launcher {
             .into_any_element(),
             !rows.is_empty(),
         ))
+    }
+
+    fn render_autocomplete_header(
+        &self,
+        trigger: &Trigger,
+        file_mode: Option<&FileMentionMode>,
+        resolved_dir: Option<&Path>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let pill = |label: String, tone: crate::theme::TagTone| {
+            let palette = theme.tag_palette(tone);
+            div()
+                .h(px(17.0))
+                .px(px(6.0))
+                .flex_none()
+                .rounded(tokens::radius::xs())
+                .bg(palette.bg)
+                .border_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .text_size(tokens::font::caption())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text)
+                .child(label)
+        };
+        let bar = div()
+            .flex_none()
+            .h(px(26.0))
+            .px(px(10.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .flex()
+            .items_center()
+            .gap(px(7.0));
+        match trigger.kind {
+            TriggerKind::Command => {
+                let palette = theme.tag_palette(crate::theme::TagTone::CommandBuiltin);
+                bar.child(icon("icons/command.svg", 11.5, palette.icon))
+                    .child(
+                        div()
+                            .text_size(tokens::font::caption())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(tr!("composer.commands_header")),
+                    )
+                    .into_any_element()
+            }
+            TriggerKind::Skill => {
+                let palette = theme.tag_palette(crate::theme::TagTone::Skill);
+                bar.child(icon("icons/sparkle.svg", 11.5, palette.icon))
+                    .child(pill(tr!("composer.skills_header"), crate::theme::TagTone::Skill))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(tokens::font::caption())
+                            .text_color(theme.text_ghost)
+                            .child(tr!("composer.skills_inline_hint")),
+                    )
+                    .into_any_element()
+            }
+            TriggerKind::File => match file_mode {
+                Some(FileMentionMode::Absolute { dir, .. }) => {
+                    let current_dir = resolved_dir
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| dir.display().to_string());
+                    bar.child(pill(
+                        tr!("composer.path_absolute"),
+                        crate::theme::TagTone::Mention,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(tokens::font::caption())
+                            .text_color(theme.text_tertiary)
+                            .child(current_dir),
+                    )
+                    .into_any_element()
+                }
+                _ => bar
+                    .child(pill(
+                        tr!("composer.path_relative"),
+                        crate::theme::TagTone::Mention,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(tokens::font::caption())
+                            .text_color(theme.text_ghost)
+                            .child(tr!("composer.path_absolute_hint")),
+                    )
+                    .into_any_element(),
+            },
+        }
     }
 
     fn render_autocomplete_row(
@@ -687,10 +1288,22 @@ impl Launcher {
             AutocompleteRow::Command(scored) => {
                 let command = &scored.item;
                 let composer_text = composer_complete::command_composer_text(command);
-                let icon_path = if command.scope == composer_complete::CommandScope::Skill {
-                    "icons/sparkle.svg"
-                } else {
-                    "icons/command.svg"
+                let tone = match command.scope {
+                    composer_complete::CommandScope::Skill => crate::theme::TagTone::Skill,
+                    composer_complete::CommandScope::Builtin
+                    | composer_complete::CommandScope::Launcher => {
+                        crate::theme::TagTone::CommandBuiltin
+                    }
+                    composer_complete::CommandScope::Project
+                    | composer_complete::CommandScope::User => crate::theme::TagTone::CommandCustom,
+                };
+                let palette = theme.tag_palette(tone);
+                let icon_path = match command.scope {
+                    composer_complete::CommandScope::Skill => "icons/sparkle.svg",
+                    composer_complete::CommandScope::Builtin
+                    | composer_complete::CommandScope::Launcher => "icons/command.svg",
+                    composer_complete::CommandScope::Project
+                    | composer_complete::CommandScope::User => "icons/slash.svg",
                 };
                 // Positions index the bare name; the drawn sigil shifts every
                 // byte range right by one.
@@ -698,7 +1311,7 @@ impl Launcher {
                     .into_iter()
                     .map(|range| range.start + 1..range.end + 1)
                     .collect();
-                base.child(icon(icon_path, 12.0, theme.text_tertiary))
+                base.child(icon(icon_path, 12.0, palette.icon))
                     .child(
                         div()
                             .flex_none()
@@ -732,21 +1345,25 @@ impl Launcher {
                     .child(
                         div()
                             .h(px(18.0))
-                            .px(px(5.0))
+                            .px(px(6.0))
                             .flex_none()
                             .rounded(tokens::radius::xs())
+                            .bg(palette.bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(palette.border)
                             .flex()
                             .items_center()
-                            .text_size(tokens::font::subhead())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_tertiary)
+                            .text_size(tokens::font::caption())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text)
                             .child(command.scope.label()),
                     )
                     .into_any_element()
             }
-            AutocompleteRow::File(scored) => {
+            AutocompleteRow::File {
+                scored,
+                drill_into_dir,
+            } => {
                 let file = &scored.item;
                 // The row draws basename then directory, but the positions
                 // index the full path — each segment recovers its own ranges.
@@ -757,14 +1374,23 @@ impl Launcher {
                     .rfind('/')
                     .map_or(0, |index| index + 1);
                 let name = &file.path[name_start..];
-                let parent = &file.path[..name_start.saturating_sub(1)];
+                let parent = if name_start == 1 && file.path.starts_with('/') {
+                    "/"
+                } else {
+                    &file.path[..name_start.saturating_sub(1)]
+                };
                 let name_char_offset = file.path[..name_start].chars().count();
                 let icon_path = if file.is_dir {
                     "icons/folder.svg"
                 } else {
                     super::right_panel::file_icon_for_path(&file.path)
                 };
-                base.child(icon(icon_path, 13.0, theme.text_tertiary))
+                let icon_color = if file.is_dir {
+                    theme.tag_palette(crate::theme::TagTone::Folder).icon
+                } else {
+                    theme.tag_palette(crate::theme::TagTone::Mention).icon
+                };
+                base.child(icon(icon_path, 13.0, icon_color))
                     .child(
                         div()
                             .flex_none()
@@ -793,6 +1419,25 @@ impl Launcher {
                                 )),
                         )
                     })
+                    .when(*drill_into_dir && file.is_dir, |element| {
+                        element.child(icon("icons/chevron-right.svg", 11.5, theme.text_ghost))
+                    })
+                    .into_any_element()
+            }
+            AutocompleteRow::BrowseFiles { .. } => {
+                let palette = theme.tag_palette(crate::theme::TagTone::Mention);
+                base.child(icon("icons/folder-open.svg", 13.0, palette.icon))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(tokens::font::subhead())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(tr!("composer.browse_any_path")),
+                    )
+                    .child(icon("icons/chevron-right.svg", 11.5, theme.text_ghost))
                     .into_any_element()
             }
         }
@@ -833,12 +1478,58 @@ mod tests {
         }
         for draft in [
             "@",
+            "@/Users/test",
             "see @src/lib.rs later",
+            "看看@src/lib.rs",
             "文档\n@中文",
             "a\u{3000}@file",
         ] {
             assert!(super::has_file_mention(draft));
         }
+    }
+
+    #[test]
+    fn file_mention_query_switches_to_absolute_mode_on_leading_slash_or_tilde() {
+        assert_eq!(
+            super::parse_file_mention_query(""),
+            super::FileMentionMode::Relative
+        );
+        assert_eq!(
+            super::parse_file_mention_query("src/app.rs"),
+            super::FileMentionMode::Relative
+        );
+        assert_eq!(
+            super::parse_file_mention_query("/"),
+            super::FileMentionMode::Absolute {
+                dir: std::path::PathBuf::from("/"),
+                filter: String::new(),
+                show_hidden: false,
+            }
+        );
+        assert_eq!(
+            super::parse_file_mention_query("/Users/lak"),
+            super::FileMentionMode::Absolute {
+                dir: std::path::PathBuf::from("/Users"),
+                filter: "lak".into(),
+                show_hidden: false,
+            }
+        );
+        assert_eq!(
+            super::parse_file_mention_query("/Users/lakphy/.z"),
+            super::FileMentionMode::Absolute {
+                dir: std::path::PathBuf::from("/Users/lakphy"),
+                filter: ".z".into(),
+                show_hidden: true,
+            }
+        );
+        assert_eq!(
+            super::parse_file_mention_query("~/Desk"),
+            super::FileMentionMode::Absolute {
+                dir: std::path::PathBuf::from("~"),
+                filter: "Desk".into(),
+                show_hidden: false,
+            }
+        );
     }
 
     /// The popup renders on every keystroke frame; discovery walks the

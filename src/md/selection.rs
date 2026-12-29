@@ -18,6 +18,8 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+pub use crate::platform::SelectionGranularity;
+
 /// Stable identity for one painted text element. `row` scopes it to a
 /// transcript row so ids survive virtualized remounts; `index` orders elements
 /// within that row.
@@ -55,8 +57,11 @@ pub struct Span {
 pub struct Selection {
     /// Element that owns the drag: where the mouse went down.
     anchor: Option<TextKey>,
-    /// Byte offset of the anchor within its element.
-    anchor_offset: usize,
+    /// Byte range of the anchor within its element: empty (`offset..offset`)
+    /// for a plain click, or the initial word/paragraph range for multi-click
+    /// drags so moving the pointer extends whole units without shrinking it.
+    anchor_range: Range<usize>,
+    granularity: SelectionGranularity,
     dragging: bool,
     /// Resolved spans in document order. Empty until a drag moves.
     spans: Vec<Span>,
@@ -70,15 +75,29 @@ impl Selection {
     /// Begin a drag anchored at `offset` in `key`.
     pub fn begin(&mut self, key: TextKey, offset: usize) {
         self.anchor = Some(key);
-        self.anchor_offset = offset;
+        self.anchor_range = offset..offset;
+        self.granularity = SelectionGranularity::Character;
         self.dragging = true;
         self.spans.clear();
     }
 
     /// Begin with an immediate span: double- or triple-click in one element.
+    #[cfg(test)]
     pub fn begin_with_span(&mut self, key: TextKey, text: Rc<str>, range: Range<usize>) {
+        self.begin_with_granularity(key, text, range, SelectionGranularity::Character);
+    }
+
+    /// Begin with an immediate span and drag granularity (word or paragraph).
+    pub fn begin_with_granularity(
+        &mut self,
+        key: TextKey,
+        text: Rc<str>,
+        range: Range<usize>,
+        granularity: SelectionGranularity,
+    ) {
         self.anchor = Some(key.clone());
-        self.anchor_offset = range.start;
+        self.anchor_range = range.clone();
+        self.granularity = granularity;
         self.dragging = true;
         self.spans = vec![Span {
             key,
@@ -90,7 +109,13 @@ impl Selection {
 
     /// The live drag's anchor offset, if `key` owns the drag.
     pub fn drag_anchor(&self, key: &TextKey) -> Option<usize> {
-        (self.dragging && self.anchor.as_ref() == Some(key)).then_some(self.anchor_offset)
+        (self.dragging && self.anchor.as_ref() == Some(key)).then_some(self.anchor_range.start)
+    }
+
+    /// The live drag's anchor range and granularity, if `key` owns the drag.
+    pub fn drag_state(&self, key: &TextKey) -> Option<(Range<usize>, SelectionGranularity)> {
+        (self.dragging && self.anchor.as_ref() == Some(key))
+            .then(|| (self.anchor_range.clone(), self.granularity))
     }
 
     pub fn anchor(&self) -> Option<&TextKey> {
@@ -112,6 +137,7 @@ impl Selection {
             return None;
         }
         self.dragging = false;
+        self.granularity = SelectionGranularity::Character;
         if self.is_empty() {
             self.clear();
             return None;
@@ -121,7 +147,8 @@ impl Selection {
 
     pub fn clear(&mut self) {
         self.anchor = None;
-        self.anchor_offset = 0;
+        self.anchor_range = 0..0;
+        self.granularity = SelectionGranularity::Character;
         self.dragging = false;
         self.spans.clear();
     }
@@ -241,16 +268,45 @@ impl<G> SelectionRegistry<G> {
         }
         spans
     }
+
+    /// Resolve a drag from `anchor_range` in `anchor_index` to `head`,
+    /// expanding `head` to the matching word or logical line when dragging
+    /// from a double- or triple-click.
+    pub fn resolve_granularity(
+        &self,
+        anchor_index: usize,
+        anchor_range: Range<usize>,
+        head: (usize, usize),
+        granularity: SelectionGranularity,
+    ) -> Vec<Span> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let last = self.entries.len() - 1;
+        let anchor_index = anchor_index.min(last);
+        let head_index = head.0.min(last);
+        let anchor_text = &self.entries[anchor_index].text;
+        let anchor_start = clamp_boundary(anchor_text, anchor_range.start);
+        let anchor_end = clamp_boundary(anchor_text, anchor_range.end).max(anchor_start);
+        let head_text = &self.entries[head_index].text;
+        let head_range = match granularity {
+            SelectionGranularity::Character => {
+                let offset = clamp_boundary(head_text, head.1);
+                offset..offset
+            }
+            SelectionGranularity::Word => word_range(head_text, head.1),
+            SelectionGranularity::Paragraph => line_range(head_text, head.1),
+        };
+        let start = (anchor_index, anchor_start).min((head_index, head_range.start));
+        let end = (anchor_index, anchor_end).max((head_index, head_range.end));
+        self.resolve(start, end)
+    }
 }
 
 /// Clamp a byte offset into `text` and snap it down to a char boundary. Mouse
 /// hit-testing lands on boundaries already; this guards the arithmetic paths.
 fn clamp_boundary(text: &str, offset: usize) -> usize {
-    let mut offset = offset.min(text.len());
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
+    crate::platform::clamp_char_boundary(text, offset)
 }
 
 /// Shared handles the renderer clones into paint closures.
@@ -285,42 +341,14 @@ impl<G> SelectionState<G> {
     }
 }
 
-/// Byte range around `offset` for a double click: a word-ish run, or the
-/// single non-space character under the cursor.
+/// Byte range around `offset` for a double click, shared with [`crate::input::TextInput`].
 pub fn word_range(text: &str, offset: usize) -> Range<usize> {
-    let offset = clamp_boundary(text, offset);
-    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    let before = text[..offset].chars().next_back();
-    let at = text[offset..].chars().next();
-
-    if !at.is_some_and(is_word) && !before.is_some_and(is_word) {
-        return match at {
-            Some(ch) if !ch.is_whitespace() => offset..offset + ch.len_utf8(),
-            _ => offset..offset,
-        };
-    }
-    let start = text[..offset]
-        .char_indices()
-        .rev()
-        .take_while(|(_, ch)| is_word(*ch))
-        .last()
-        .map_or(offset, |(index, _)| index);
-    let end = text[offset..]
-        .char_indices()
-        .take_while(|(_, ch)| is_word(*ch))
-        .last()
-        .map_or(offset, |(index, ch)| offset + index + ch.len_utf8());
-    start..end
+    crate::platform::word_range_at(text, offset)
 }
 
-/// Byte range of the logical line containing `offset`, for a triple click.
+/// Byte range of the logical line/paragraph containing `offset`, for a triple click.
 pub fn line_range(text: &str, offset: usize) -> Range<usize> {
-    let offset = clamp_boundary(text, offset);
-    let start = text[..offset].rfind('\n').map_or(0, |newline| newline + 1);
-    let end = text[offset..]
-        .find('\n')
-        .map_or(text.len(), |newline| offset + newline);
-    start..end
+    crate::platform::paragraph_range_at(text, offset)
 }
 
 #[cfg(test)]
@@ -468,14 +496,47 @@ mod tests {
         let text = "let foo_bar = 12;";
         assert_eq!(word_range(text, 5), 4..11);
         assert_eq!(word_range(text, 4), 4..11);
-        assert_eq!(word_range(text, 11), 4..11);
+        assert_eq!(&text[word_range(text, 11)], " ");
         assert_eq!(word_range(text, 15), 14..16);
         assert_eq!(&text[word_range(text, 12)], "=");
-        assert_eq!(word_range(text, 3), 0..3);
+        assert_eq!(&text[word_range(text, 3)], " ");
 
         // Mid-character offsets snap down rather than panicking.
         let unicode = "héllo wörld";
         assert_eq!(&unicode[word_range(unicode, 2)], "héllo");
+    }
+
+    #[test]
+    fn word_and_paragraph_drag_selection_extends_whole_units() {
+        let registry = registry(&[
+            ("r1", "alpha beta gamma"),
+            ("r1", "first line\nsecond line"),
+        ]);
+
+        // Double-click "beta" (6..10) and move slightly inside it: never shrinks.
+        let inside = registry.resolve_granularity(0, 6..10, (0, 8), SelectionGranularity::Word);
+        assert_eq!(selected(&registry, &inside), vec!["beta"]);
+
+        // Drag left into "alpha" extends by whole word while preserving "beta".
+        let left = registry.resolve_granularity(0, 6..10, (0, 2), SelectionGranularity::Word);
+        assert_eq!(selected(&registry, &left), vec!["alpha beta"]);
+
+        // Drag across elements into "first" extends by whole word across blocks.
+        let across = registry.resolve_granularity(0, 6..10, (1, 2), SelectionGranularity::Word);
+        assert_eq!(selected(&registry, &across), vec!["beta gamma", "first"]);
+
+        // Triple-click "second line" (11..22) and drag up to "first line" selects both lines.
+        let lines =
+            registry.resolve_granularity(1, 11..22, (1, 3), SelectionGranularity::Paragraph);
+        assert_eq!(selected(&registry, &lines), vec!["first line\nsecond line"]);
+
+        // Triple-click "second line" and drag into previous element selects full paragraph.
+        let paragraphs =
+            registry.resolve_granularity(1, 11..22, (0, 7), SelectionGranularity::Paragraph);
+        assert_eq!(
+            selected(&registry, &paragraphs),
+            vec!["alpha beta gamma", "first line\nsecond line"]
+        );
     }
 
     #[test]

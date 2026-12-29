@@ -1,7 +1,8 @@
 use super::*;
 use crate::ui::menu::TogglePickerFavorite;
 
-mod paths;
+pub(super) mod paths;
+pub(super) use paths::ComposerTagPreview;
 #[cfg(test)]
 pub(super) use paths::upload_file;
 
@@ -3228,6 +3229,11 @@ impl Launcher {
         let composer_focused = self.composer.read(cx).is_visually_focused(window, cx);
         let drop_wash = theme.composer.blend(theme.overlay_strong);
         let drop_ring = theme.accent.opacity(0.7);
+        let show_tag_preview =
+            autocomplete.is_none() && !self.composer.read(cx).context_menu_open(cx);
+        let tag_preview = show_tag_preview
+            .then(|| self.render_composer_tag_preview(&theme))
+            .flatten();
         div().flex_none().px(tokens::space::xl()).child(
             div()
                 .w_full()
@@ -3308,6 +3314,7 @@ impl Launcher {
                         }))
                 })
                 .children(autocomplete)
+                .children(tag_preview)
                 .child(self.composer.clone())
                 .child(
                     self.composer_toolbar.clone().cached(

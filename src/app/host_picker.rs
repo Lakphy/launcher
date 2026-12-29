@@ -99,7 +99,7 @@ enum TailAction {
     End { extend: bool },
 }
 
-type Accept = Box<dyn FnMut(&mut Launcher, PathBuf, &mut Context<Launcher>)>;
+type Accept = Box<dyn FnMut(&mut Launcher, PathBuf, bool, &mut Context<Launcher>)>;
 
 struct Fields {
     filter: Entity<gpui_component::input::InputState>,
@@ -254,7 +254,19 @@ impl Launcher {
         mode: HostPickerMode,
         workspace: Option<PathBuf>,
         cx: &mut Context<Self>,
-        callback: impl FnMut(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+        mut callback: impl FnMut(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        self.pick_host_path_with_kind(mode, workspace, cx, move |this, path, _is_dir, cx| {
+            callback(this, path, cx);
+        });
+    }
+
+    pub(super) fn pick_host_path_with_kind(
+        &mut self,
+        mode: HostPickerMode,
+        workspace: Option<PathBuf>,
+        cx: &mut Context<Self>,
+        callback: impl FnMut(&mut Self, PathBuf, bool, &mut Context<Self>) + 'static,
     ) {
         let source = self.server.applied_connection();
         let info = source.client.daemon_info();
@@ -426,11 +438,12 @@ impl Launcher {
         picker.restore_focus(window, cx);
         if picker.selection.indices.is_empty() {
             if let Some(folder) = picker.folder {
-                (picker.accept)(self, folder, cx);
+                (picker.accept)(self, folder, true, cx);
             }
         } else {
             for index in picker.selection.indices {
-                (picker.accept)(self, picker.rows[index].entry.absolute_path.clone(), cx);
+                let entry = &picker.rows[index].entry;
+                (picker.accept)(self, entry.absolute_path.clone(), entry.is_dir, cx);
             }
         }
         cx.notify();

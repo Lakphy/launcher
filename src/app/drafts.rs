@@ -288,6 +288,8 @@ impl Launcher {
             .unwrap_or_default();
         self.composer
             .update(cx, |input, cx| input.set_path_draft(draft, cx));
+        self.prepare_file_mentions(cx);
+        self.sync_composer_semantic_tags(cx);
         cx.notify();
     }
 

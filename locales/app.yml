@@ -1426,6 +1426,20 @@ composer.suggestions:
   en: Composer suggestions
 composer.loading_suggestions:
   en: Loading suggestions…
+composer.commands_header:
+  en: Commands & Skills
+composer.skills_header:
+  en: Skills
+composer.skills_inline_hint:
+  en: Inline skill
+composer.path_relative:
+  en: Relative
+composer.path_absolute:
+  en: Absolute
+composer.path_absolute_hint:
+  en: Type @/ for absolute path
+composer.browse_any_path:
+  en: Choose any file or folder…
 composer.file_index_limit:
   en: "Suggestions cover up to %{count} paths. Other files may be missing."
 composer.remove_attachment:

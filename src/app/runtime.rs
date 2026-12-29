@@ -588,6 +588,8 @@ impl Launcher {
         if let Some(client) = &change.reconnected {
             self.host_images.reconnect(client, cx);
             self.remote_images.borrow_mut().clear();
+            self.composer_tag_hover = None;
+            self.composer_tag_previews.clear();
             self.reconnect_editor_drafts(client, cx);
             self.invalidate_commit_dialog(cx);
             self.repository_card.activity_refresh = None;

@@ -3,19 +3,22 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::md::highlight::{self, Lang, TokenClass};
-use crate::persistence::ComposerDraft;
-use crate::platform::key_binding;
+use crate::persistence::{ComposerDraft, ComposerDraftAttachment};
+use crate::platform::{SelectionGranularity, key_binding, paragraph_range_at, word_range_at};
 use crate::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use crate::ui::scrollbar::{self, ScrollbarState};
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase, Element,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle,
-    SharedString, StyledText, Subscription, Task, TextLayout, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, size,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, TextLayout, TextRun,
+    TransformationMatrix, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
+    point, prelude::*, px, quad, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+pub use path_tags::{HoveredPathTag, HoveredTagPayload, SemanticTag, SemanticTagInfo};
 
 use crate::theme::{Theme, sp};
 
@@ -620,6 +623,16 @@ pub enum InputEvent {
 #[derive(Clone)]
 pub struct MediaPaste(pub Vec<ClipboardEntry>);
 
+/// Emitted when the pointer enters, leaves, or switches between inline path
+/// tag pills so the owning composer can anchor a hover preview card.
+#[derive(Clone)]
+pub struct PathTagHoverEvent(pub Option<HoveredPathTag>);
+
+/// Emitted on a clean single click over a resolved inline path tag pill so the
+/// owning composer can open a full preview (e.g., the image lightbox).
+#[derive(Clone)]
+pub struct PathTagOpenEvent(pub ComposerDraftAttachment);
+
 /// Respect the representation priority chosen by the source application.
 /// Finder puts paths first (and a text fallback second), while screenshots put
 /// an image first. Text-first clipboard content remains ordinary text paste.
@@ -681,6 +694,7 @@ const AUTO_HEIGHT_MAX: Pixels = px(300.);
 /// paint-only syntax colouring, specialised through config rather than forks.
 pub struct TextInput {
     path_spans: path_tags::Spans,
+    semantic_tags: Vec<SemanticTag>,
     focus_handle: FocusHandle,
     mode: FieldMode,
     read_only: bool,
@@ -741,6 +755,10 @@ pub struct TextInput {
     caret_reconciled: Option<(usize, usize, Pixels)>,
     last_layout: Option<TextLayout>,
     last_layout_metrics: Option<LayoutMetrics>,
+    last_path_tag_layouts: Vec<path_tags::PathTagLayout>,
+    last_viewport_bounds: Option<Bounds<Pixels>>,
+    hovered_path_tag: Option<HoveredPathTag>,
+    pressed_path_tag_id: Option<String>,
     /// Horizontal goal and soft-wrap affinity for consecutive Up/Down
     /// presses. A byte offset at a wrap boundary can mean either the end of
     /// one visual row or the start of the next, so the offset alone is not
@@ -753,7 +771,8 @@ pub struct TextInput {
     /// the walk reaches either end.
     prompt_recall: Option<PromptRecall>,
     is_selecting: bool,
-    selected_word_range: Option<Range<usize>>,
+    selection_granularity: SelectionGranularity,
+    selection_anchor_range: Option<Range<usize>>,
     history: EditHistory,
     external_context_menu_focus_holds: usize,
     context_menu: ContextMenuHandle,
@@ -850,6 +869,7 @@ impl TextInput {
             focus_click_select_all: false,
             language: None,
             path_spans: Vec::new(),
+            semantic_tags: Vec::new(),
             highlight: Vec::new(),
             search_matches: Vec::new(),
             active_search_match: None,
@@ -865,11 +885,16 @@ impl TextInput {
             caret_reconciled: None,
             last_layout: None,
             last_layout_metrics: None,
+            last_path_tag_layouts: Vec::new(),
+            last_viewport_bounds: None,
+            hovered_path_tag: None,
+            pressed_path_tag_id: None,
             vertical_navigation: None,
             prompt_history: None,
             prompt_recall: None,
             is_selecting: false,
-            selected_word_range: None,
+            selection_granularity: SelectionGranularity::Character,
+            selection_anchor_range: None,
             history: EditHistory::default(),
             external_context_menu_focus_holds: 0,
             context_menu: {
@@ -1005,13 +1030,41 @@ impl TextInput {
         self.tab_stop()
     }
 
-    // GPUI indexes shaped text in UTF-8 bytes. The mask has one bullet per scalar.
+    fn has_inline_tags(&self) -> bool {
+        !self.path_spans.is_empty() || !self.semantic_tags.is_empty()
+    }
+
+    // GPUI indexes shaped text in UTF-8 bytes. Password masks map one bullet
+    // per scalar; inline tags swap delimiters/sigils for non-breaking space
+    // pads so the flat pill's icon and close button stay inline with the caret.
+    fn display_text(&self) -> SharedString {
+        if self.password {
+            "•".repeat(self.content.chars().count()).into()
+        } else if self.has_inline_tags() {
+            path_tags::display_text(&self.content, &self.path_spans, &self.semantic_tags)
+        } else {
+            self.content.clone()
+        }
+    }
+
+    fn display_len(&self) -> usize {
+        if self.password {
+            self.content.chars().count() * '•'.len_utf8()
+        } else if self.has_inline_tags() {
+            path_tags::display_len(&self.content, &self.path_spans, &self.semantic_tags)
+        } else {
+            self.content.len()
+        }
+    }
+
     fn display_offset(&self, offset: usize) -> usize {
         if self.password {
             self.content[..self.content.floor_char_boundary(offset)]
                 .chars()
                 .count()
                 * '•'.len_utf8()
+        } else if self.has_inline_tags() {
+            path_tags::display_offset(&self.content, &self.path_spans, &self.semantic_tags, offset)
         } else {
             offset
         }
@@ -1023,9 +1076,106 @@ impl TextInput {
                 .char_indices()
                 .nth(index / '•'.len_utf8())
                 .map_or(self.content.len(), |(byte, _)| byte)
+        } else if self.has_inline_tags() {
+            path_tags::content_offset(&self.content, &self.path_spans, &self.semantic_tags, index)
         } else {
             index.min(self.content.len())
         }
+    }
+
+    fn set_hovered_path_tag(&mut self, next: Option<HoveredPathTag>, cx: &mut Context<Self>) {
+        if self.hovered_path_tag == next {
+            return;
+        }
+        let hover_target_changed = self
+            .hovered_path_tag
+            .as_ref()
+            .map(|tag| (&tag.id, &tag.bounds, &tag.payload))
+            != next
+                .as_ref()
+                .map(|tag| (&tag.id, &tag.bounds, &tag.payload));
+        self.hovered_path_tag = next.clone();
+        if hover_target_changed {
+            cx.emit(PathTagHoverEvent(next));
+        }
+        cx.notify();
+    }
+
+    fn hit_path_tag(&self, position: Point<Pixels>) -> Option<(&path_tags::PathTagLayout, bool)> {
+        if let Some(viewport) = self.last_viewport_bounds
+            && !viewport.contains(&position)
+        {
+            return None;
+        }
+        self.last_path_tag_layouts.iter().find_map(|layout| {
+            layout
+                .contains(position)
+                .then(|| (layout, layout.close_bounds.contains(&position)))
+        })
+    }
+
+    fn update_path_tag_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.is_selecting || !self.has_inline_tags() {
+            self.set_hovered_path_tag(None, cx);
+            return;
+        }
+        let next = self.hit_path_tag(position).and_then(|(layout, over_close)| {
+            let payload = match layout.source {
+                path_tags::InlineTagSource::Path(index) => {
+                    let (_, attachment) = self.path_spans.get(index)?;
+                    HoveredTagPayload::Attachment(attachment.clone())
+                }
+                path_tags::InlineTagSource::Semantic(index) => {
+                    let tag = self.semantic_tags.get(index)?;
+                    match &tag.info {
+                        SemanticTagInfo::Command {
+                            name,
+                            scope,
+                            argument_hint,
+                            description,
+                        } => HoveredTagPayload::Command {
+                            name: name.clone(),
+                            scope: *scope,
+                            argument_hint: argument_hint.clone(),
+                            description: description.clone(),
+                        },
+                        SemanticTagInfo::Mention { path, is_dir } => HoveredTagPayload::Mention {
+                            path: path.clone(),
+                            is_dir: *is_dir,
+                        },
+                    }
+                }
+            };
+            Some(HoveredPathTag {
+                id: layout.id.clone(),
+                tone: layout.tone,
+                icon: layout.icon,
+                bounds: layout.anchor_bounds(),
+                over_close,
+                payload,
+            })
+        });
+        self.set_hovered_path_tag(next, cx);
+    }
+
+    fn remove_inline_tag(&mut self, source: path_tags::InlineTagSource, cx: &mut Context<Self>) {
+        let range = match source {
+            path_tags::InlineTagSource::Path(index) => {
+                let Some((range, _)) = self.path_spans.get(index) else {
+                    return;
+                };
+                range.clone()
+            }
+            path_tags::InlineTagSource::Semantic(index) => {
+                let Some(tag) = self.semantic_tags.get(index) else {
+                    return;
+                };
+                tag.range.clone()
+            }
+        };
+        let remove = path_tags::removal_range(&self.content, &range);
+        self.set_hovered_path_tag(None, cx);
+        self.replace_range(remove, "", cx);
     }
 
     /// Make Escape clear the field first, the filter-field convention: only
@@ -1125,6 +1275,7 @@ impl TextInput {
         self.vertical_navigation = None;
         self.history.seal();
         self.refresh_highlight();
+        self.set_hovered_path_tag(None, cx);
         self.pause_blink_cursor(cx);
         cx.emit(InputEvent::Edited);
         cx.notify();
@@ -1224,6 +1375,10 @@ impl TextInput {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.path_spans.clear();
+        self.semantic_tags.clear();
+        self.last_path_tag_layouts.clear();
+        self.pressed_path_tag_id = None;
+        self.set_hovered_path_tag(None, cx);
         self.abandon_prompt_recall();
         let changed = !self.content.is_empty();
         self.content = "".into();
@@ -1246,6 +1401,10 @@ impl TextInput {
 
     pub fn set_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.path_spans.clear();
+        self.semantic_tags.clear();
+        self.last_path_tag_layouts.clear();
+        self.pressed_path_tag_id = None;
+        self.set_hovered_path_tag(None, cx);
         self.abandon_prompt_recall();
         let content = content.into();
         let changed = self.content != content;
@@ -1483,7 +1642,7 @@ impl TextInput {
         let Some(layout) = self
             .last_layout
             .as_ref()
-            .filter(|layout| layout.len() == self.content.len())
+            .filter(|layout| layout.len() == self.display_len())
         else {
             // The field normally has a current layout whenever it can receive
             // a key. If an edit and this action race the next paint, let an
@@ -1513,7 +1672,7 @@ impl TextInput {
         let (current_row, goal_x) = if let Some(navigation) = continuing {
             (navigation.visual_row, navigation.goal_x)
         } else {
-            let Some(position) = layout.position_for_index(anchor) else {
+            let Some(position) = layout.position_for_index(self.display_offset(anchor)) else {
                 self.vertical_navigation = None;
                 cx.propagate();
                 return;
@@ -1543,11 +1702,13 @@ impl TextInput {
             return;
         }
 
-        let Some((offset, cursor_x)) = visual_row_offset_for_x(layout, target_row, goal_x) else {
+        let Some((display_offset, cursor_x)) = visual_row_offset_for_x(layout, target_row, goal_x)
+        else {
             self.vertical_navigation = None;
             cx.propagate();
             return;
         };
+        let offset = self.path_boundary(self.content_offset(display_offset), down);
 
         let previous_range = self.selected_range.clone();
         let previous_row = continuing.map(|navigation| navigation.visual_row);
@@ -1636,7 +1797,7 @@ impl TextInput {
         let layout = self
             .last_layout
             .as_ref()
-            .filter(|layout| layout.len() == self.content.len())?;
+            .filter(|layout| layout.len() == self.display_len())?;
         let row_count = visual_row_count(layout);
         if row_count == 0 {
             return None;
@@ -1655,12 +1816,13 @@ impl TextInput {
             })
             .map(|navigation| navigation.visual_row)
             .or_else(|| {
-                let position = layout.position_for_index(cursor)?;
+                let position = layout.position_for_index(self.display_offset(cursor))?;
                 let row = ((position.y - bounds.top()) / layout.line_height()) as usize;
                 Some(row.min(row_count - 1))
             })?;
         let goal_x = if to_end { layout_width } else { px(0.) };
-        let (offset, cursor_x) = visual_row_offset_for_x(layout, row, goal_x)?;
+        let (display_offset, cursor_x) = visual_row_offset_for_x(layout, row, goal_x)?;
+        let offset = self.content_offset(display_offset);
         Some((
             offset,
             VerticalNavigation {
@@ -2141,11 +2303,13 @@ impl TextInput {
     ) {
         self.abandon_prompt_recall();
         self.content = content.into();
+        self.semantic_tags.clear();
         self.selected_range = selection;
         self.selection_reversed = selection_reversed;
         self.marked_range = None;
         self.vertical_navigation = None;
         self.refresh_highlight();
+        self.set_hovered_path_tag(None, cx);
         self.pause_blink_cursor(cx);
         cx.emit(InputEvent::Edited);
         cx.notify();
@@ -2159,8 +2323,30 @@ impl TextInput {
     ) {
         self.abandon_prompt_recall();
         self.vertical_navigation = None;
+        self.pressed_path_tag_id = None;
+        if event.click_count == 1
+            && !event.modifiers.shift
+            && let Some((layout, over_close)) = self.hit_path_tag(event.position)
+        {
+            if over_close {
+                let source = layout.source;
+                self.is_selecting = false;
+                self.focus_click_select_all = false;
+                self.remove_inline_tag(source, cx);
+                return;
+            }
+            if let path_tags::InlineTagSource::Path(index) = layout.source
+                && let Some((_, item)) = self.path_spans.get(index)
+                && item.is_image
+                && !path_tags::is_pending(item)
+            {
+                self.pressed_path_tag_id = Some(layout.id.clone());
+            }
+        }
         self.is_selecting = true;
-        self.selected_word_range = None;
+        self.selection_granularity = SelectionGranularity::Character;
+        self.selection_anchor_range = None;
+        self.set_hovered_path_tag(None, cx);
         // A plain click that is also the focusing click arms select-all for
         // its release. This handler runs before gpui's focus-on-mouse-down
         // transfer (user listeners dispatch first in the bubble phase), so
@@ -2172,19 +2358,22 @@ impl TextInput {
         let offset = self.index_for_mouse_position(event.position);
 
         if event.click_count >= 3 {
-            self.selected_range = 0..self.content.len();
+            let range = self.click_unit_range(offset, SelectionGranularity::Paragraph);
+            self.selected_range = range.clone();
             self.selection_reversed = false;
-            self.selected_word_range = Some(self.selected_range.clone());
+            self.selection_granularity = SelectionGranularity::Paragraph;
+            self.selection_anchor_range = Some(range);
             self.pause_blink_cursor(cx);
             cx.notify();
             return;
         }
 
         if event.click_count == 2 {
-            let range = word_range_at(&self.content, offset);
+            let range = self.click_unit_range(offset, SelectionGranularity::Word);
             self.selected_range = range.clone();
             self.selection_reversed = false;
-            self.selected_word_range = (!range.is_empty()).then_some(range);
+            self.selection_granularity = SelectionGranularity::Word;
+            self.selection_anchor_range = Some(range);
             self.pause_blink_cursor(cx);
             cx.notify();
             return;
@@ -2206,9 +2395,20 @@ impl TextInput {
         window.focus(&self.focus_handle, cx);
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
-        self.selected_word_range = None;
+        self.selection_granularity = SelectionGranularity::Character;
+        self.selection_anchor_range = None;
+        if let Some(pressed_id) = self.pressed_path_tag_id.take()
+            && self.selected_range.is_empty()
+            && let Some((layout, over_close)) = self.hit_path_tag(event.position)
+            && !over_close
+            && layout.id == pressed_id
+            && let path_tags::InlineTagSource::Path(index) = layout.source
+            && let Some((_, item)) = self.path_spans.get(index)
+        {
+            cx.emit(PathTagOpenEvent(item.clone()));
+        }
         if self.focus_click_select_all {
             self.focus_click_select_all = false;
             self.select_all_text(cx);
@@ -2217,13 +2417,57 @@ impl TextInput {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+            let offset = self.index_for_mouse_position(event.position);
+            self.drag_select_to(offset, cx);
             // Growing a real drag-selection turns the focusing click into a
             // range selection; releasing must keep it.
             if !self.selected_range.is_empty() {
                 self.focus_click_select_all = false;
+                self.pressed_path_tag_id = None;
             }
         }
+    }
+
+    fn click_unit_range(&self, offset: usize, granularity: SelectionGranularity) -> Range<usize> {
+        if self.password {
+            return 0..self.content.len();
+        }
+        match granularity {
+            SelectionGranularity::Character => {
+                let offset = self.path_boundary(offset, offset > self.cursor_offset());
+                offset..offset
+            }
+            SelectionGranularity::Word => self.path_range(word_range_at(&self.content, offset)),
+            SelectionGranularity::Paragraph => {
+                self.path_range(paragraph_range_at(&self.content, offset))
+            }
+        }
+    }
+
+    fn drag_select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if self.selection_granularity == SelectionGranularity::Character {
+            self.select_to(offset, cx);
+            return;
+        }
+        self.abandon_prompt_recall();
+        self.vertical_navigation = None;
+        let anchor = self
+            .selection_anchor_range
+            .clone()
+            .unwrap_or(offset..offset);
+        let head = self.click_unit_range(offset, self.selection_granularity);
+        if head.start < anchor.start {
+            self.selected_range = head.start..anchor.end;
+            self.selection_reversed = true;
+        } else if head.end > anchor.end {
+            self.selected_range = anchor.start..head.end;
+            self.selection_reversed = false;
+        } else {
+            self.selected_range = anchor;
+            self.selection_reversed = false;
+        }
+        self.pause_blink_cursor(cx);
+        cx.notify();
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -2278,10 +2522,6 @@ impl TextInput {
         if self.selected_range.end < self.selected_range.start {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
-        if let Some(word_range) = self.selected_word_range.as_ref() {
-            self.selected_range.start = self.selected_range.start.min(word_range.start);
-            self.selected_range.end = self.selected_range.end.max(word_range.end);
         }
     }
 
@@ -2361,18 +2601,10 @@ fn next_word_boundary(content: &str, offset: usize) -> usize {
         .unwrap_or(content.len())
 }
 
-fn word_range_at(content: &str, offset: usize) -> Range<usize> {
-    content
-        .split_word_bound_indices()
-        .find_map(|(index, segment)| {
-            let range = index..index + segment.len();
-            range.contains(&offset).then_some(range)
-        })
-        .unwrap_or(offset..offset)
-}
-
 impl EventEmitter<InputEvent> for TextInput {}
 impl EventEmitter<MediaPaste> for TextInput {}
+impl EventEmitter<PathTagHoverEvent> for TextInput {}
+impl EventEmitter<PathTagOpenEvent> for TextInput {}
 
 impl EntityInputHandler for TextInput {
     fn text_for_range(
@@ -2449,6 +2681,9 @@ impl EntityInputHandler for TextInput {
             self.history.finalize_composition();
         }
         self.refresh_highlight();
+        if self.hovered_path_tag.is_some() {
+            self.set_hovered_path_tag(None, cx);
+        }
         self.pause_blink_cursor(cx);
         if previous != self.content {
             cx.emit(InputEvent::Edited);
@@ -2550,11 +2785,7 @@ impl EntityInputHandler for TextInput {
                     } else {
                         metrics.text_origin
                     };
-                    let display_text: SharedString = if self.password {
-                        "•".repeat(self.content.chars().count()).into()
-                    } else {
-                        self.content.clone()
-                    };
+                    let display_text = self.display_text();
                     let run = TextRun {
                         len: display_text.len(),
                         font: metrics.font.clone(),
@@ -2940,6 +3171,7 @@ impl SearchPaint<'static> {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn input_text_runs(
     display_len: usize,
@@ -2951,12 +3183,41 @@ fn input_text_runs(
     token_color: impl Fn(TokenClass) -> Hsla,
     search: SearchPaint,
 ) -> Vec<TextRun> {
+    input_text_runs_with_tags(
+        display_len,
+        base_run,
+        selected_range,
+        marked_range,
+        selection_color,
+        highlight,
+        token_color,
+        search,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn input_text_runs_with_tags(
+    display_len: usize,
+    base_run: TextRun,
+    selected_range: Option<&Range<usize>>,
+    marked_range: Option<&Range<usize>>,
+    selection_color: Hsla,
+    highlight: &[(Range<usize>, TokenClass)],
+    token_color: impl Fn(TokenClass) -> Hsla,
+    search: SearchPaint,
+    tag_colors: &[(Range<usize>, Hsla)],
+) -> Vec<TextRun> {
     let mut boundaries = vec![0, display_len];
     for range in [selected_range, marked_range].into_iter().flatten() {
         boundaries.push(range.start.min(display_len));
         boundaries.push(range.end.min(display_len));
     }
     for (range, _) in highlight {
+        boundaries.push(range.start.min(display_len));
+        boundaries.push(range.end.min(display_len));
+    }
+    for (range, _) in tag_colors {
         boundaries.push(range.start.min(display_len));
         boundaries.push(range.end.min(display_len));
     }
@@ -2984,11 +3245,17 @@ fn input_text_runs(
         .filter_map(|boundary| {
             let start = boundary[0];
             let end = boundary[1];
+            let tag_color = tag_colors.get(
+                tag_colors.partition_point(|(range, _)| range.end <= start),
+            ).filter(|(range, _)| range.start <= start && range.end >= end)
+            .map(|(_, color)| *color);
             let token_index = highlight.partition_point(|(range, _)| range.end <= start);
-            let color = highlight
-                .get(token_index)
-                .filter(|(range, _)| range.start <= start && range.end >= end)
-                .map_or(base_run.color, |(_, class)| token_color(*class));
+            let color = tag_color.unwrap_or_else(|| {
+                highlight
+                    .get(token_index)
+                    .filter(|(range, _)| range.start <= start && range.end >= end)
+                    .map_or(base_run.color, |(_, class)| token_color(*class))
+            });
             let background_color = if search
                 .active
                 .is_some_and(|range| range.start <= start && range.end >= end)
@@ -3053,11 +3320,7 @@ impl Element for InputElement {
             (input.placeholder.clone(), theme.text_ghost, None, None)
         } else {
             (
-                if input.password {
-                    "•".repeat(content.chars().count()).into()
-                } else {
-                    content
-                },
+                input.display_text(),
                 style.color,
                 Some(&selected),
                 marked.as_ref(),
@@ -3084,7 +3347,21 @@ impl Element for InputElement {
                 active_color: theme.warning.opacity(0.5),
             }
         };
-        let runs = input_text_runs(
+        let mut tag_colors = Vec::new();
+        if !content_is_empty && !input.password && input.has_inline_tags() {
+            for (span, item) in &input.path_spans {
+                let disp = display_range(span);
+                let palette = theme.tag_palette(path_tags::attachment_tone(item));
+                tag_colors.push((disp, palette.text));
+            }
+            for tag in &input.semantic_tags {
+                let disp = display_range(&tag.range);
+                let palette = theme.tag_palette(tag.tone);
+                tag_colors.push((disp, palette.text));
+            }
+            tag_colors.sort_by_key(|(range, _)| range.start);
+        }
+        let runs = input_text_runs_with_tags(
             display_text.len(),
             base_run,
             selected_range,
@@ -3097,6 +3374,7 @@ impl Element for InputElement {
             },
             |class| palette.token(class),
             search,
+            &tag_colors,
         );
         let mut text = StyledText::new(display_text).with_runs(runs);
         let (layout_id, text_layout_state) = text.request_layout(id, inspector_id, window, cx);
@@ -3200,9 +3478,45 @@ impl Element for InputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let input = self.input.read(cx);
-        let focus_handle = input.focus_handle.clone();
-        let visually_focused = input.is_visually_focused(window);
+        let (focus_handle, visually_focused, inline_tags_snapshot, hovered_tag) = {
+            let input = self.input.read(cx);
+            let mut tags = Vec::new();
+            if !input.password && input.has_inline_tags() {
+                for (index, (span, item)) in input.path_spans.iter().enumerate() {
+                    let disp = input.display_offset(span.start)..input.display_offset(span.end);
+                    let id = item
+                        .tag
+                        .as_ref()
+                        .map(|tag| tag.id.clone())
+                        .unwrap_or_else(|| format!("path-{index}-{}", span.start));
+                    tags.push((
+                        path_tags::InlineTagSource::Path(index),
+                        id,
+                        disp,
+                        path_tags::attachment_tone(item),
+                        path_tags::tag_icon(item),
+                    ));
+                }
+                for (index, tag) in input.semantic_tags.iter().enumerate() {
+                    let disp =
+                        input.display_offset(tag.range.start)..input.display_offset(tag.range.end);
+                    tags.push((
+                        path_tags::InlineTagSource::Semantic(index),
+                        tag.id.clone(),
+                        disp,
+                        tag.tone,
+                        tag.icon,
+                    ));
+                }
+                tags.sort_by_key(|(_, _, disp, _, _)| disp.start);
+            }
+            (
+                input.focus_handle.clone(),
+                input.is_visually_focused(window),
+                tags,
+                input.hovered_path_tag.clone(),
+            )
+        };
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -3217,11 +3531,77 @@ impl Element for InputElement {
         window.on_mouse_event({
             let input = self.input.clone();
             move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && input.read(cx).is_selecting {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let (selecting, track_hover) = {
+                    let state = input.read(cx);
+                    (
+                        state.is_selecting,
+                        state.has_inline_tags() || state.hovered_path_tag.is_some(),
+                    )
+                };
+                if selecting {
                     input.update(cx, |input, cx| input.on_mouse_move(event, window, cx));
+                } else if track_hover {
+                    input.update(cx, |input, cx| {
+                        input.update_path_tag_hover(event.position, cx)
+                    });
                 }
             }
         });
+        if !inline_tags_snapshot.is_empty() || hovered_tag.is_some() {
+            window.on_mouse_event({
+                let input = self.input.clone();
+                move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && input.read(cx).hovered_path_tag.is_some() {
+                        input.update(cx, |input, cx| input.set_hovered_path_tag(None, cx));
+                    }
+                }
+            });
+        }
+        let text_layout = layout_state.text.layout().clone();
+        let theme = Theme::current(cx);
+        let mut tag_layouts = Vec::with_capacity(inline_tags_snapshot.len());
+        if !inline_tags_snapshot.is_empty() {
+            for (source, id, disp, tone, icon_path) in &inline_tags_snapshot {
+                let rects = path_tags::pill_rects(&text_layout, disp.clone());
+                if rects.is_empty() {
+                    continue;
+                }
+                let close_bounds = path_tags::close_button_bounds(*rects.last().unwrap());
+                let is_hovered = hovered_tag.as_ref().is_some_and(|tag| tag.id == *id);
+                let palette = theme.tag_palette(*tone);
+                let bg = if is_hovered {
+                    palette.bg_hover
+                } else {
+                    palette.bg
+                };
+                let border = if is_hovered {
+                    palette.border_hover
+                } else {
+                    palette.border
+                };
+                for &rect in &rects {
+                    window.paint_quad(quad(
+                        rect,
+                        px(5.0),
+                        bg,
+                        px(1.0),
+                        border,
+                        BorderStyle::Solid,
+                    ));
+                }
+                tag_layouts.push(path_tags::PathTagLayout {
+                    source: *source,
+                    id: id.clone(),
+                    tone: *tone,
+                    icon: icon_path,
+                    rects,
+                    close_bounds,
+                });
+            }
+        }
         layout_state.text.paint(
             None,
             None,
@@ -3231,12 +3611,73 @@ impl Element for InputElement {
             window,
             cx,
         );
+        if !tag_layouts.is_empty() {
+            let icon_size = px(11.5);
+            let close_icon_size = px(8.5);
+            for layout in &tag_layouts {
+                let is_hovered = hovered_tag.as_ref().is_some_and(|tag| tag.id == layout.id);
+                let over_close =
+                    is_hovered && hovered_tag.as_ref().is_some_and(|tag| tag.over_close);
+                let palette = theme.tag_palette(layout.tone);
+                if let Some(&first) = layout.rects.first() {
+                    let icon_bounds = Bounds::new(
+                        point(
+                            first.left() + px(5.5),
+                            first.top() + (first.size.height - icon_size) * 0.5,
+                        ),
+                        size(icon_size, icon_size),
+                    );
+                    let _ = window.paint_svg(
+                        icon_bounds,
+                        SharedString::new_static(layout.icon),
+                        None,
+                        TransformationMatrix::unit(),
+                        palette.icon,
+                        cx,
+                    );
+                }
+                if over_close {
+                    window.paint_quad(quad(
+                        layout.close_bounds,
+                        px(crate::ui::tokens::radius::XS),
+                        palette.close_hover_bg,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
+                let close_svg_bounds = Bounds::new(
+                    point(
+                        layout.close_bounds.left()
+                            + (layout.close_bounds.size.width - close_icon_size) * 0.5,
+                        layout.close_bounds.top()
+                            + (layout.close_bounds.size.height - close_icon_size) * 0.5,
+                    ),
+                    size(close_icon_size, close_icon_size),
+                );
+                let close_color = if over_close {
+                    palette.close_hover
+                } else if is_hovered {
+                    palette.icon
+                } else {
+                    palette.close
+                };
+                let _ = window.paint_svg(
+                    close_svg_bounds,
+                    SharedString::new_static("icons/x.svg"),
+                    None,
+                    TransformationMatrix::unit(),
+                    close_color,
+                    cx,
+                );
+            }
+        }
         if visually_focused && let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
         }
-        let text_layout = layout_state.text.layout().clone();
         let text_bounds = text_layout.bounds();
         let line_height = text_layout.line_height();
+        let viewport_bounds = window.content_mask().bounds;
         let wrap_width =
             (self.input.read(cx).mode == FieldMode::MultiLine).then_some(bounds.size.width);
         let mut metrics = LayoutMetrics {
@@ -3257,6 +3698,8 @@ impl Element for InputElement {
             }
             input.last_layout = Some(text_layout);
             input.last_layout_metrics = Some(metrics);
+            input.last_path_tag_layouts = tag_layouts;
+            input.last_viewport_bounds = Some(viewport_bounds);
         });
     }
 }
@@ -3292,7 +3735,11 @@ impl Render for TextInput {
                 !self.password && self.mode == FieldMode::SingleLine,
                 |field| field.aria_value(self.content.clone()),
             )
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.hovered_path_tag.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -3513,6 +3960,12 @@ impl ComposerInput {
             cx.subscribe(&input, |_, _, event: &MediaPaste, cx| {
                 cx.emit(ComposerAttachmentPaste(event.0.clone()));
             }),
+            cx.subscribe(&input, |_, _, event: &PathTagHoverEvent, cx| {
+                cx.emit(event.clone());
+            }),
+            cx.subscribe(&input, |_, _, event: &PathTagOpenEvent, cx| {
+                cx.emit(event.clone());
+            }),
         ];
         Self {
             input,
@@ -3653,6 +4106,8 @@ impl Focusable for ComposerInput {
 
 impl EventEmitter<ComposerEvent> for ComposerInput {}
 impl EventEmitter<ComposerAttachmentPaste> for ComposerInput {}
+impl EventEmitter<PathTagHoverEvent> for ComposerInput {}
+impl EventEmitter<PathTagOpenEvent> for ComposerInput {}
 
 #[cfg(test)]
 mod tests {
@@ -4792,6 +5247,300 @@ mod tests {
         assert_eq!(word_range_at(text, 9), 8..13);
         assert_eq!(word_range_at(text, 14), 14..text.len());
         assert_eq!(word_range_at(text, text.len()), text.len()..text.len());
+    }
+
+    #[gpui::test]
+    fn triple_click_selects_only_current_paragraph_and_drags_by_paragraph(cx: &mut TestAppContext) {
+        let text = "first paragraph\nsecond paragraph\nthird paragraph";
+        let (input, cx) = setup_input(cx, text, px(300.));
+        let second_start = text.find("second").unwrap();
+        let second_end = text.find("\nthird").unwrap();
+        let first_mid = cx.read_entity(&input, |input, _| {
+            let (pos, line_height) = input.position_for_offset(3).unwrap();
+            gpui::point(pos.x + px(1.), pos.y + line_height * 0.5)
+        });
+        let second_mid = cx.read_entity(&input, |input, _| {
+            let (pos, line_height) = input.position_for_offset(second_start + 3).unwrap();
+            gpui::point(pos.x + px(1.), pos.y + line_height * 0.5)
+        });
+        let third_mid = cx.read_entity(&input, |input, _| {
+            let (pos, line_height) = input.position_for_offset(second_end + 4).unwrap();
+            gpui::point(pos.x + px(1.), pos.y + line_height * 0.5)
+        });
+
+        let click_at = |position, click_count| gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        };
+        let move_to = |position| gpui::MouseMoveEvent {
+            position,
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        };
+
+        // Triple-clicking paragraph 2 selects only paragraph 2, not the whole field.
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.on_mouse_down(&click_at(second_mid, 3), window, cx);
+            });
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.selected_range, second_start..second_end);
+        });
+
+        // Dragging up into paragraph 1 extends to include paragraph 1 whole.
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.on_mouse_move(&move_to(first_mid), window, cx);
+            });
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.selected_range, 0..second_end);
+            assert!(input.selection_reversed);
+        });
+
+        // Dragging down into paragraph 3 switches direction and includes paragraph 3 whole.
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.on_mouse_move(&move_to(third_mid), window, cx);
+            });
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.selected_range, second_start..text.len());
+            assert!(!input.selection_reversed);
+        });
+    }
+
+    #[gpui::test]
+    fn double_click_drags_by_word(cx: &mut TestAppContext) {
+        let text = "alpha beta gamma";
+        let (input, cx) = setup_input(cx, text, px(300.));
+        let pos_of = |offset| {
+            cx.read_entity(&input, |input, _| {
+                let (pos, line_height) = input.position_for_offset(offset).unwrap();
+                gpui::point(pos.x + px(1.), pos.y + line_height * 0.5)
+            })
+        };
+        let beta_pos = pos_of(7);
+        let alpha_pos = pos_of(2);
+        let gamma_pos = pos_of(13);
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.on_mouse_down(
+                    &gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: beta_pos,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 2,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.selected_range, 6..10);
+        });
+
+        // Drag left into "alpha": extends to the start of "alpha" while keeping "beta".
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.on_mouse_move(
+                    &gpui::MouseMoveEvent {
+                        position: alpha_pos,
+                        pressed_button: Some(gpui::MouseButton::Left),
+                        modifiers: gpui::Modifiers::default(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.selected_range, 0..10);
+            assert!(input.selection_reversed);
+        });
+
+        // Drag right into "gamma": snaps to the end of "gamma".
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.on_mouse_move(
+                    &gpui::MouseMoveEvent {
+                        position: gamma_pos,
+                        pressed_button: Some(gpui::MouseButton::Left),
+                        modifiers: gpui::Modifiers::default(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.selected_range, 6..16);
+            assert!(!input.selection_reversed);
+        });
+    }
+
+    #[gpui::test]
+    fn double_click_inside_path_tag_selects_whole_tag(cx: &mut TestAppContext) {
+        let (composer, cx) = setup_composer(cx);
+        cx.update(|_, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.set_content("check  end", cx);
+                composer
+                    .input
+                    .update(cx, |input, cx| input.select_range(6..6, cx));
+                composer.insert_pending_path("p1".into(), "foo.rs".into(), cx);
+            });
+        });
+        cx.run_until_parked();
+        let (tag_start, tag_end, inner_pos) = cx.read_entity(&composer, |composer, cx| {
+            let input = composer.input.read(cx);
+            let tag = input.path_spans[0].0.clone();
+            let (pos, line_height) = input.position_for_offset(tag.start + 4).unwrap();
+            (
+                tag.start,
+                tag.end,
+                gpui::point(pos.x + px(1.), pos.y + line_height * 0.5),
+            )
+        });
+        cx.update(|window, cx| {
+            composer.read(cx).input.clone().update(cx, |input, cx| {
+                input.on_mouse_down(
+                    &gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: inner_pos,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 2,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.input.read(cx).selected_range, tag_start..tag_end);
+        });
+    }
+
+    #[gpui::test]
+    fn path_tag_pill_hover_open_and_close_button_work(cx: &mut TestAppContext) {
+        let (composer, cx) = setup_composer(cx);
+        let hovers = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let hovers_sink = hovers.clone();
+        let opened_sink = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&composer, move |_, event: &super::PathTagHoverEvent, _| {
+                hovers_sink
+                    .borrow_mut()
+                    .push(event.0.as_ref().map(|tag| tag.id.clone()));
+            })
+            .detach();
+            cx.subscribe(&composer, move |_, event: &super::PathTagOpenEvent, _| {
+                opened_sink.borrow_mut().push(event.0.name.clone());
+            })
+            .detach();
+            composer.update(cx, |composer, cx| {
+                composer.set_content("check  end", cx);
+                composer
+                    .input
+                    .update(cx, |input, cx| input.select_range(6..6, cx));
+                composer.insert_pending_path("img-1".into(), "shot.png".into(), cx);
+                composer.resolve_path(
+                    "img-1",
+                    crate::persistence::ComposerDraftAttachment {
+                        path: PathBuf::from("/tmp/shot.png"),
+                        mention: "/tmp/shot.png".into(),
+                        name: "shot.png".into(),
+                        is_dir: false,
+                        is_image: true,
+                        blob_reference: None,
+                        tag: Some(launcher_client::attachments::PathTag {
+                            id: "img-1".into(),
+                            start: 0,
+                            end: 0,
+                            source: launcher_client::attachments::PathSource::Original,
+                        }),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let (pill_center, close_center) = cx.read_entity(&composer, |composer, cx| {
+            let input = composer.input.read(cx);
+            let layout = &input.last_path_tag_layouts[0];
+            (layout.anchor_bounds().center(), layout.close_bounds.center())
+        });
+
+        // Hovering the pill emits a hover event with its id and bounds.
+        cx.update(|_, cx| {
+            composer.read(cx).input.clone().update(cx, |input, cx| {
+                input.update_path_tag_hover(pill_center, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(hovers.borrow().as_slice(), &[Some("img-1".to_owned())]);
+
+        // Clean single-click on a resolved image pill body emits PathTagOpenEvent.
+        cx.update(|window, cx| {
+            composer.read(cx).input.clone().update(cx, |input, cx| {
+                input.on_mouse_down(
+                    &gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: pill_center,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                input.on_mouse_up(
+                    &gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Left,
+                        position: pill_center,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(opened.borrow().as_slice(), &["shot.png"]);
+
+        // Clicking the pill's `×` close button removes the tag without selecting text.
+        cx.update(|window, cx| {
+            composer.read(cx).input.clone().update(cx, |input, cx| {
+                input.on_mouse_down(
+                    &gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: close_center,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.read_entity(&composer, |composer, cx| {
+            let input = composer.input.read(cx);
+            assert!(input.path_spans.is_empty());
+            assert_eq!(input.content(), "check end");
+            assert!(input.hovered_path_tag.is_none());
+        });
     }
 
     /// ASCII keeps UTF-16 and UTF-8 offsets in step, so composing after it has

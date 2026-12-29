@@ -698,6 +698,13 @@ composer.steer_current: 引导当前回合
 composer.starting_agent: 正在启动智能体…
 composer.suggestions: 输入建议
 composer.loading_suggestions: 正在加载建议…
+composer.commands_header: 命令与技能
+composer.skills_header: 技能
+composer.skills_inline_hint: 行内调用技能
+composer.path_relative: 相对路径
+composer.path_absolute: 绝对路径
+composer.path_absolute_hint: 输入 @/ 切换绝对路径
+composer.browse_any_path: 选择任意位置的文件或文件夹…
 composer.file_index_limit: "索引已达到 %{count} 条路径的上限，部分文件可能不会出现在建议中。"
 composer.remove_attachment: 移除 %{name}
 composer.finish_draft_before_edit: 请先发送或清空当前草稿，再编辑队列中的消息。

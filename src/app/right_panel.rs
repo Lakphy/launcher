@@ -487,7 +487,7 @@ fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::
     }
 }
 
-fn file_icon_for_name(name: &str) -> &'static str {
+pub(crate) fn file_icon_for_name(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     let named_icon = if name.starts_with("readme") {
         Some("icons/file-types/readme.svg")

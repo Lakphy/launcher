@@ -242,6 +242,134 @@ impl Theme {
     pub fn success_border(&self) -> Hsla {
         self.success.opacity(if self.is_dark { 0.36 } else { 0.28 })
     }
+
+    /// Flat semantic palette for inline composer tag pills, autocomplete scope
+    /// badges, and hover preview badges. Uses tinted fills and 1px hairline
+    /// borders with no drop shadows.
+    pub fn tag_palette(&self, tone: TagTone) -> TagPalette {
+        if self.is_dark {
+            let tinted = |base: u32, icon_hex: u32, text_hex: u32| {
+                let base: Hsla = rgb(base).into();
+                let icon: Hsla = rgb(icon_hex).into();
+                let text: Hsla = rgb(text_hex).into();
+                TagPalette {
+                    bg: base.opacity(0.14),
+                    bg_hover: base.opacity(0.22),
+                    border: base.opacity(0.28),
+                    border_hover: base.opacity(0.48),
+                    icon,
+                    text,
+                    close: icon.opacity(0.55),
+                    close_hover: text,
+                    close_hover_bg: base.opacity(0.28),
+                }
+            };
+            match tone {
+                TagTone::Skill => tinted(0xA78BFA, 0xC4B5FD, 0xEDE9FE),
+                TagTone::CommandBuiltin => tinted(0x60A5FA, 0x93C5FD, 0xDBEAFE),
+                TagTone::CommandCustom => tinted(0x34D399, 0x6EE7B7, 0xD1FAE5),
+                TagTone::Mention => tinted(0x38BDF8, 0x7DD3FC, 0xE0F2FE),
+                TagTone::Image => tinted(0xFBBF24, 0xFCD34D, 0xFEF3C7),
+                TagTone::Folder => tinted(0xFB923C, 0xFDBA74, 0xFFEDD5),
+                TagTone::File => TagPalette {
+                    bg: hsla(0.0, 0.0, 1.0, 0.07),
+                    bg_hover: hsla(0.0, 0.0, 1.0, 0.12),
+                    border: hsla(0.0, 0.0, 1.0, 0.15),
+                    border_hover: hsla(0.0, 0.0, 1.0, 0.30),
+                    icon: self.text_secondary,
+                    text: self.text,
+                    close: self.text_ghost,
+                    close_hover: self.text,
+                    close_hover_bg: hsla(0.0, 0.0, 1.0, 0.14),
+                },
+                TagTone::Pending => TagPalette {
+                    bg: hsla(0.0, 0.0, 1.0, 0.045),
+                    bg_hover: hsla(0.0, 0.0, 1.0, 0.085),
+                    border: hsla(0.0, 0.0, 1.0, 0.10),
+                    border_hover: hsla(0.0, 0.0, 1.0, 0.22),
+                    icon: self.text_ghost,
+                    text: self.text_secondary,
+                    close: self.text_ghost,
+                    close_hover: self.text,
+                    close_hover_bg: hsla(0.0, 0.0, 1.0, 0.12),
+                },
+            }
+        } else {
+            let tinted = |base: u32, icon_hex: u32, text_hex: u32| {
+                let base: Hsla = rgb(base).into();
+                let icon: Hsla = rgb(icon_hex).into();
+                let text: Hsla = rgb(text_hex).into();
+                TagPalette {
+                    bg: base.opacity(0.09),
+                    bg_hover: base.opacity(0.15),
+                    border: base.opacity(0.22),
+                    border_hover: base.opacity(0.38),
+                    icon,
+                    text,
+                    close: icon.opacity(0.58),
+                    close_hover: text,
+                    close_hover_bg: base.opacity(0.18),
+                }
+            };
+            match tone {
+                TagTone::Skill => tinted(0x7C3AED, 0x7C3AED, 0x5B21B6),
+                TagTone::CommandBuiltin => tinted(0x2563EB, 0x2563EB, 0x1D4ED8),
+                TagTone::CommandCustom => tinted(0x059669, 0x059669, 0x047857),
+                TagTone::Mention => tinted(0x0284C7, 0x0284C7, 0x0369A1),
+                TagTone::Image => tinted(0xD97706, 0xD97706, 0x92400E),
+                TagTone::Folder => tinted(0xEA580C, 0xEA580C, 0x9A3412),
+                TagTone::File => TagPalette {
+                    bg: hsla(0.0, 0.0, 0.04, 0.045),
+                    bg_hover: hsla(0.0, 0.0, 0.04, 0.085),
+                    border: hsla(0.0, 0.0, 0.04, 0.13),
+                    border_hover: hsla(0.0, 0.0, 0.04, 0.24),
+                    icon: self.text_secondary,
+                    text: self.text,
+                    close: self.text_ghost,
+                    close_hover: self.text,
+                    close_hover_bg: hsla(0.0, 0.0, 0.04, 0.10),
+                },
+                TagTone::Pending => TagPalette {
+                    bg: hsla(0.0, 0.0, 0.04, 0.03),
+                    bg_hover: hsla(0.0, 0.0, 0.04, 0.065),
+                    border: hsla(0.0, 0.0, 0.04, 0.09),
+                    border_hover: hsla(0.0, 0.0, 0.04, 0.18),
+                    icon: self.text_ghost,
+                    text: self.text_secondary,
+                    close: self.text_ghost,
+                    close_hover: self.text,
+                    close_hover_bg: hsla(0.0, 0.0, 0.04, 0.08),
+                },
+            }
+        }
+    }
+}
+
+/// Semantic color category for composer inline tag pills and scope badges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TagTone {
+    Skill,
+    CommandBuiltin,
+    CommandCustom,
+    Mention,
+    Image,
+    Folder,
+    File,
+    Pending,
+}
+
+/// Flat surface, hairline border, and ink tokens for one [`TagTone`].
+#[derive(Clone, Copy, Debug)]
+pub struct TagPalette {
+    pub bg: Hsla,
+    pub bg_hover: Hsla,
+    pub border: Hsla,
+    pub border_hover: Hsla,
+    pub icon: Hsla,
+    pub text: Hsla,
+    pub close: Hsla,
+    pub close_hover: Hsla,
+    pub close_hover_bg: Hsla,
 }
 
 #[derive(Clone, Copy)]
