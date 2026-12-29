@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.7]
+
+- Fix double-click and triple-click word/paragraph selection across the composer and chat transcript with native macOS CJK word segmentation and unit-granularity drag extension.
+- Render pasted files, images, folders, slash commands, skills, and `@` file mentions as flat, color-coded inline tag pills with hover previews and one-click removal.
+- Distinguish prompt-start slash commands from mid-prompt inline skills in autocomplete, semantic tags, and provider skill submission.
+- Upgrade `@` file mentions with workspace-relative paths by default, live `@/` and `@~/` absolute directory browsing, and an arbitrary-location file/folder picker.
+
 ## [0.7.6]
 
 - Hide inline remote tracking branches on Git repository cards and reveal the upstream branch on hover.
