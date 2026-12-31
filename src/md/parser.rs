@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag,
@@ -27,6 +27,7 @@ use super::html::{
     self, HtmlBlockToken, InlineHtmlAction, classify_inline_html, has_cross_block_html_container,
     parse_html_block,
 };
+use super::render::PromptTag;
 
 /// GFM §6.5 Extended Autolinks: bare `http://` / `https://` URLs, `www.` URLs,
 /// and bare email addresses.
@@ -64,6 +65,8 @@ pub struct InlineStyle {
     pub link_title: Option<String>,
     /// 1-based footnote number when this run is a resolved `[^label]` reference.
     pub footnote_ref: Option<usize>,
+    /// Presentation only. The run still contains the original text for search and copy.
+    pub(crate) prompt_tag: Option<Arc<PromptTag>>,
 }
 
 /// One run of identically styled inline text.
@@ -377,11 +380,17 @@ pub fn parse(source: &str) -> BlockTree {
 /// single newlines inside paragraphs collapse like standard CommonMark
 /// documents so 80-column hard-wrapped files (README, docs) reflow smoothly.
 pub fn parse_with_soft_break_folding(source: &str, fold_soft_breaks: bool) -> BlockTree {
+    parse_source(source, fold_soft_breaks, &[])
+}
+
+fn parse_source(source: &str, fold_soft_breaks: bool, prompt_tags: &[Arc<PromptTag>]) -> BlockTree {
     let events = Parser::new_ext(source, options())
         .into_offset_iter()
         .collect::<Vec<_>>();
     let mut cursor = Cursor {
         events: &events,
+        prompt_source: (!prompt_tags.is_empty()).then_some(source),
+        prompt_tags,
         index: 0,
         fold_soft_breaks,
         footnote_defs: HashMap::new(),
@@ -842,6 +851,8 @@ impl TopBlockAssembler {
 
 struct Cursor<'a, 'e> {
     events: &'a [(Event<'e>, Range<usize>)],
+    prompt_source: Option<&'a str>,
+    prompt_tags: &'a [Arc<PromptTag>],
     index: usize,
     fold_soft_breaks: bool,
     footnote_defs: HashMap<String, Vec<Block>>,
@@ -870,6 +881,68 @@ impl<'e> Cursor<'_, 'e> {
             self.index += 1;
         }
         event
+    }
+
+    /// Project sorted, disjoint source ranges before Markdown removes syntax.
+    /// A literal path can span several Text events (e.g. `src/[id]/foo_bar.rs`).
+    /// Adjacent pieces with the same tag rejoin in `merge_pieces`.
+    fn push_text(
+        &self,
+        pieces: &mut Vec<InlinePiece>,
+        text: &str,
+        leading_bytes: usize,
+        style: InlineStyle,
+    ) {
+        let mut offset = 0;
+        if !self.prompt_tags.is_empty()
+            && !style.code
+            && !style.kbd
+            && !style.mark
+            && !style.superscript
+            && !style.subscript
+            && !style.math
+            && style.link.is_none()
+        {
+            let event = &self.events[self.index - 1].1;
+            let start = event.start + leading_bytes;
+            let end = start + text.len();
+            let first = self
+                .prompt_tags
+                .partition_point(|tag| tag.range.end <= start);
+            for tag in &self.prompt_tags[first..] {
+                if tag.range.start >= end {
+                    break;
+                }
+                let from = tag.range.start.saturating_sub(start);
+                let to = tag.range.end.min(end).saturating_sub(start);
+                if from < offset || from >= to || start + to > event.end {
+                    continue;
+                }
+                let Some(literal) = text.get(from..to) else {
+                    continue;
+                };
+                if offset < from {
+                    pieces.push(InlinePiece::Run(InlineRun {
+                        text: text[offset..from].to_owned(),
+                        style: style.clone(),
+                    }));
+                }
+                pieces.push(InlinePiece::Run(InlineRun {
+                    text: literal.to_owned(),
+                    style: InlineStyle {
+                        prompt_tag: Some(tag.clone()),
+                        ..style.clone()
+                    },
+                }));
+                offset = to;
+            }
+        }
+        if offset < text.len() {
+            pieces.push(InlinePiece::Run(InlineRun {
+                text: text[offset..].to_owned(),
+                style,
+            }));
+        }
     }
 }
 
@@ -1084,13 +1157,15 @@ fn parse_block_sequence(cursor: &mut Cursor) -> Vec<Block> {
     let mut assembler = TopBlockAssembler::default();
     let mut inline: Vec<InlinePiece> = Vec::new();
     let mut inline_state = InlineHtmlState::default();
+    let prompt_source = cursor.prompt_source;
 
     let flush = |assembler: &mut TopBlockAssembler,
                  inline: &mut Vec<InlinePiece>,
                  inline_state: &mut InlineHtmlState| {
         inline_state.flush_picture(inline);
         if !inline.is_empty() {
-            for block in pieces_into_blocks(merge_pieces(std::mem::take(inline))) {
+            let pieces = merge_source_pieces(std::mem::take(inline), prompt_source);
+            for block in pieces_into_blocks(pieces) {
                 assembler.push_block(0..0, block);
             }
         }
@@ -1266,7 +1341,7 @@ fn parse_inline_container(cursor: &mut Cursor) -> Vec<InlinePiece> {
         );
     }
     inline_state.flush_picture(&mut pieces);
-    merge_pieces(pieces)
+    merge_source_pieces(pieces, cursor.prompt_source)
 }
 
 /// Split inline pieces into blocks, so images become their own block and the
@@ -1387,12 +1462,7 @@ fn parse_inline_event(
                 )
             {
                 let prefix = &text[..text.len() - 1];
-                if !prefix.is_empty() {
-                    pieces.push(InlinePiece::Run(InlineRun {
-                        text: prefix.to_owned(),
-                        style: style.clone(),
-                    }));
-                }
+                cursor.push_text(pieces, prefix, 0, style.clone());
                 let Some(Event::Code(expr)) = cursor.next_event() else {
                     unreachable!();
                 };
@@ -1405,19 +1475,10 @@ fn parse_inline_event(
                     text: expr.into_string(),
                     style: math_style,
                 }));
-                let rest = &after[1..];
-                if !rest.is_empty() {
-                    pieces.push(InlinePiece::Run(InlineRun {
-                        text: rest.to_owned(),
-                        style,
-                    }));
-                }
+                cursor.push_text(pieces, &after[1..], 1, style);
                 return;
             }
-            pieces.push(InlinePiece::Run(InlineRun {
-                text: text.to_string(),
-                style,
-            }));
+            cursor.push_text(pieces, &text, 0, style);
         }
         Event::Code(text) => {
             let mut code_style = style;
@@ -1687,6 +1748,11 @@ fn is_valid_gfm_domain(domain: &str) -> bool {
 /// Coalesce neighbouring runs that share a style, then linkify GFM extended
 /// autolinks and expand GitHub emoji shortcodes in ordinary prose runs.
 pub(crate) fn merge_pieces(pieces: Vec<InlinePiece>) -> Vec<InlinePiece> {
+    let linked = linkify_bare_urls(coalesce_pieces(pieces));
+    expand_emoji_pieces(linked)
+}
+
+fn coalesce_pieces(pieces: Vec<InlinePiece>) -> Vec<InlinePiece> {
     let mut merged: Vec<InlinePiece> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match piece {
@@ -1705,8 +1771,30 @@ pub(crate) fn merge_pieces(pieces: Vec<InlinePiece>) -> Vec<InlinePiece> {
             image => merged.push(image),
         }
     }
-    let linked = linkify_bare_urls(merged);
-    expand_emoji_pieces(linked)
+    merged
+}
+
+fn merge_source_pieces(pieces: Vec<InlinePiece>, prompt_source: Option<&str>) -> Vec<InlinePiece> {
+    let mut merged = merge_pieces(pieces);
+    if let Some(source) = prompt_source {
+        let mut removed = false;
+        // Links, Markdown delimiters and escapes can split a path or consume
+        // bytes. Never substitute a tag for a fragment of the original text.
+        for piece in &mut merged {
+            if let InlinePiece::Run(run) = piece
+                && let Some(tag) = &run.style.prompt_tag
+                && (run.style.link.is_some()
+                    || source.get(tag.range.clone()) != Some(run.text.as_str()))
+            {
+                run.style.prompt_tag = None;
+                removed = true;
+            }
+        }
+        if removed {
+            return coalesce_pieces(merged);
+        }
+    }
+    merged
 }
 
 /// Expand GitHub `:shortcode:` emojis in non-code, non-math, non-URL text runs.
@@ -1942,9 +2030,13 @@ impl IncrementalParser {
 
     /// Discard all state and parse `text` from scratch.
     pub fn reset(&mut self, text: &str) {
+        self.reset_prompt(text, &[]);
+    }
+
+    pub(crate) fn reset_prompt(&mut self, text: &str, tags: &[Arc<PromptTag>]) {
         self.text = text.to_owned();
-        self.tree = parse_with_soft_break_folding(&self.text, self.fold_soft_breaks);
-        self.full_reparse_only = requires_full_reparse(&self.text);
+        self.tree = parse_source(&self.text, self.fold_soft_breaks, tags);
+        self.full_reparse_only = !tags.is_empty() || requires_full_reparse(&self.text);
         self.stable_prefix = self.settled_prefix();
     }
 
@@ -2122,6 +2214,69 @@ fn has_link_definition(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prompt_tag(range: Range<usize>) -> Arc<PromptTag> {
+        Arc::new(PromptTag {
+            range,
+            label: "file.rs".into(),
+            tone: crate::theme::TagTone::Mention,
+            icon: "icons/file.svg",
+            payload: crate::input::HoveredTagPayload::Mention {
+                path: "file.rs".into(),
+                is_dir: false,
+            },
+        })
+    }
+
+    #[test]
+    fn prompt_tags_preserve_markdown_text_and_match_literal_source_offsets() {
+        let source = "**看🙂** @src/foo_bar.rs $x$ /docs/图 [1].rs\n请看 @src/foo_bar.rs";
+        let mention = "@src/foo_bar.rs";
+        let path = "/docs/图 [1].rs";
+        let start = source.find(path).unwrap();
+        let tags = [
+            prompt_tag(start..start + path.len()),
+            prompt_tag(source.rfind(mention).unwrap()..source.len()),
+        ];
+        let mut parser = IncrementalParser::new();
+        parser.reset_prompt(source, &tags);
+        let block = &parser.tree().blocks[0].block;
+        assert_eq!(
+            paragraph_text(block),
+            paragraph_text(&parse(source).blocks[0].block)
+        );
+        let Block::Paragraph { runs } = block else {
+            panic!()
+        };
+        let found = runs
+            .iter()
+            .filter_map(|run| Some((run.text.as_str(), run.style.prompt_tag.as_ref()?)))
+            .collect::<Vec<_>>();
+        assert_eq!(found, [(path, &tags[0]), (mention, &tags[1])]);
+        parser.reset_prompt(source, &[]);
+        assert_eq!(parser.tree(), &parse(source));
+    }
+
+    #[test]
+    fn prompt_tags_skip_links_code_math_and_invalid_boundaries() {
+        let source = "图 `@a.rs` [@a.rs](file.md) $@a.rs$ <kbd>@a.rs</kbd>\n\n```\n@a.rs\n```";
+        let mut tags = vec![prompt_tag(1..2)];
+        tags.extend(
+            source
+                .match_indices("@a.rs")
+                .map(|(i, text)| prompt_tag(i..i + text.len())),
+        );
+        let mut parser = IncrementalParser::new();
+        parser.reset_prompt(source, &tags);
+        assert_eq!(parser.tree(), &parse(source));
+
+        let source = "请看 @src/**foo**.rs";
+        parser.reset_prompt(
+            source,
+            &[prompt_tag(source.find('@').unwrap()..source.len())],
+        );
+        assert_eq!(parser.tree(), &parse(source));
+    }
 
     #[test]
     fn math_keeps_inline_order_styles_and_display_blocks() {

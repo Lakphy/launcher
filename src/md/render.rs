@@ -54,6 +54,8 @@ use crate::ui::menu::{ContextMenuHandle, context_menu};
 use crate::ui::tooltip::Tooltip;
 
 mod math_text;
+mod prompt;
+pub(crate) use prompt::{PromptTag, PromptTagEvent, PromptTagHandler};
 
 /// Selection geometry: the laid-out text handle for one painted element.
 #[derive(Clone)]
@@ -539,6 +541,7 @@ pub fn flatten(
     let mut sup_ranges: Vec<Range<usize>> = Vec::new();
     let mut sub_ranges: Vec<Range<usize>> = Vec::new();
     let mut math = Vec::new();
+    let mut tags = Vec::new();
 
     let push_merged =
         |ranges: &mut Vec<Range<usize>>, start: usize, end: usize| match ranges.last_mut() {
@@ -553,6 +556,13 @@ pub fn flatten(
         let start = text.len();
         text.push_str(&run.text);
         let end = text.len();
+        if let Some(tag) = &run.style.prompt_tag {
+            tags.push(math_text::TagSpan {
+                range: start..end,
+                tag: tag.clone(),
+                run: out.len(),
+            });
+        }
         if run.style.math {
             math.push(math_text::MathSpan {
                 range: start..end,
@@ -625,7 +635,14 @@ pub fn flatten(
         out.push(TextRun {
             len: run.text.len(),
             font: run_font,
-            color: if is_link || is_footnote_ref {
+            color: if let Some(tag) = &run.style.prompt_tag {
+                let theme = if palette.is_dark {
+                    Theme::dark()
+                } else {
+                    Theme::light()
+                };
+                theme.tag_palette(tag.tone).text
+            } else if is_link || is_footnote_ref {
                 palette.link
             } else if run.style.code {
                 palette.code_text
@@ -645,13 +662,14 @@ pub fn flatten(
     }
 
     let has_math = !math.is_empty();
-    let use_prose_flow = !has_math
-        && (!code_ranges.is_empty()
-            || !kbd_ranges.is_empty()
-            || !mark_ranges.is_empty()
-            || !sup_ranges.is_empty()
-            || !sub_ranges.is_empty()
-            || needs_rich_wrapping(&text));
+    let use_prose_flow = !tags.is_empty()
+        || !has_math
+            && (!code_ranges.is_empty()
+                || !kbd_ranges.is_empty()
+                || !mark_ranges.is_empty()
+                || !sup_ranges.is_empty()
+                || !sub_ranges.is_empty()
+                || needs_rich_wrapping(&text));
     FlatText {
         text: text.into(),
         runs: out,
@@ -662,7 +680,7 @@ pub fn flatten(
         sup_ranges,
         sub_ranges,
         math: has_math.then(|| Rc::new(math_text::MathData::new(math))),
-        prose_flow: use_prose_flow.then(|| Rc::new(math_text::MathData::new(Vec::new()))),
+        prose_flow: use_prose_flow.then(|| Rc::new(math_text::MathData::prose(tags))),
         wrapped_cache: RefCell::new(WrappedTextCache::default()),
     }
 }
@@ -787,6 +805,7 @@ impl TableLayoutCache {
 /// parser's stable prefix, so a streamed delta rebuilds the final block's
 /// elements and reuses every settled one.
 pub struct MarkdownView {
+    prompt: Option<Box<prompt::PromptCache>>,
     parser: IncrementalParser,
     /// Mended replacement for the final block while streaming.
     tail: Vec<TopBlock>,
@@ -830,6 +849,7 @@ impl MarkdownView {
     pub fn new() -> Self {
         Self {
             parser: IncrementalParser::new(),
+            prompt: None,
             tail: Vec::new(),
             flats: Rc::new(RefCell::new(HashMap::new())),
             table_layouts: Rc::new(RefCell::new(HashMap::new())),
@@ -877,6 +897,11 @@ impl MarkdownView {
     }
 
     pub fn set_text(&mut self, text: &str, mend: bool) {
+        // An authoritative replacement can reuse a row id. Never carry
+        // prompt-only decorations over to a different kind of message.
+        if self.prompt.take().is_some() {
+            *self = Self::new();
+        }
         let was_streaming = self.streaming.replace(mend);
         if !mend && was_streaming {
             *self.veil.borrow_mut() = RowVeil::default();
@@ -1037,6 +1062,7 @@ pub struct Ctx<'a> {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
+    prompt_tag_handler: Option<PromptTagHandler>,
     /// Host connection, root and optional Markdown source directory.
     image_scope: Option<ImageScope>,
     /// Cross-frame flatten cache, when this render has one to consult.
@@ -1067,6 +1093,7 @@ impl<'a> Ctx<'a> {
             selection,
             search: None,
             link_handler: None,
+            prompt_tag_handler: None,
             image_scope: None,
             cache: None,
             next_ordinal: Cell::new(0),
@@ -1085,6 +1112,11 @@ impl<'a> Ctx<'a> {
 
     pub fn with_link_handler(mut self, handler: LinkHandler) -> Self {
         self.link_handler = Some(handler);
+        self
+    }
+
+    pub(crate) fn with_prompt_tags(mut self, handler: PromptTagHandler) -> Self {
+        self.prompt_tag_handler = Some(handler);
         self
     }
 
@@ -1132,6 +1164,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
+            prompt_tag_handler: self.prompt_tag_handler.clone(),
             image_scope: self.image_scope.clone(),
             cache: Some(RenderCache::from_view(view)),
             next_ordinal: Cell::new(self.next_ordinal.get()),
@@ -1154,6 +1187,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
+            prompt_tag_handler: self.prompt_tag_handler.clone(),
             image_scope: self.image_scope.clone(),
             cache: self.cache,
             next_ordinal: Cell::new(self.next_ordinal.get()),
@@ -1176,6 +1210,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
+            prompt_tag_handler: self.prompt_tag_handler.clone(),
             image_scope: self.image_scope.clone(),
             cache: self.cache,
             next_ordinal: Cell::new(self.next_ordinal.get()),
@@ -1198,6 +1233,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
+            prompt_tag_handler: self.prompt_tag_handler.clone(),
             image_scope: self.image_scope.clone(),
             cache: self.cache,
             next_ordinal: Cell::new(self.next_ordinal.get()),
@@ -1996,7 +2032,11 @@ pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection)
                         2 => selection.begin_with_granularity(
                             entry.key.clone(),
                             entry.text.clone(),
-                            word_range(&entry.text, offset),
+                            match &entry.geometry {
+                                TextGeometry::Math(layout) => layout.tag_range_at(event.position),
+                                _ => None,
+                            }
+                            .unwrap_or_else(|| word_range(&entry.text, offset)),
                             SelectionGranularity::Word,
                         ),
                         count if count >= 3 => selection.begin_with_granularity(
@@ -2290,6 +2330,7 @@ struct MarkdownBlocks {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
+    prompt_tag_handler: Option<PromptTagHandler>,
     image_scope: Option<ImageScope>,
     math_enabled: bool,
     math_menu: Option<ContextMenuHandle>,
@@ -2308,6 +2349,7 @@ impl MarkdownBlocks {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
+            prompt_tag_handler: self.prompt_tag_handler.clone(),
             image_scope: self.image_scope.clone(),
             cache: Some(RenderCache {
                 flats: &self.flats,
@@ -2700,6 +2742,7 @@ fn markdown_capped<'a>(
             selection: ctx.selection.clone(),
             search: ctx.search.clone(),
             link_handler: ctx.link_handler.clone(),
+            prompt_tag_handler: ctx.prompt_tag_handler.clone(),
             image_scope: ctx.image_scope.clone(),
             math_enabled: ctx.math_enabled,
             math_menu: ctx.math_menu.clone(),
@@ -4112,6 +4155,7 @@ struct VirtualizedTableBody {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
+    prompt_tag_handler: Option<PromptTagHandler>,
     image_scope: Option<ImageScope>,
     math_enabled: bool,
     math_menu: Option<ContextMenuHandle>,
@@ -4128,6 +4172,7 @@ impl VirtualizedTableBody {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
+            prompt_tag_handler: self.prompt_tag_handler.clone(),
             image_scope: self.image_scope.clone(),
             cache: Some(RenderCache {
                 flats: &self.flats,
@@ -4524,6 +4569,7 @@ fn render_table(
             selection: ctx.selection.clone(),
             search: ctx.search.clone(),
             link_handler: ctx.link_handler.clone(),
+            prompt_tag_handler: ctx.prompt_tag_handler.clone(),
             image_scope: ctx.image_scope.clone(),
             math_enabled: ctx.math_enabled,
             math_menu: ctx.math_menu.clone(),

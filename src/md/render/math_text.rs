@@ -5,6 +5,7 @@
 //! with precomputed inline-code pill rects and viewport culling.
 
 use super::*;
+use crate::input::inline_tags;
 use crate::md::math;
 use crate::ui::menu::MenuItem;
 use gpui::{
@@ -22,18 +23,56 @@ pub struct MathSpan {
 }
 
 #[derive(Debug)]
+pub(super) struct TagSpan {
+    /// Byte offsets in flattened prose, before any label substitutions.
+    pub range: Range<usize>,
+    pub tag: Arc<PromptTag>,
+    pub run: usize,
+}
+
+#[derive(Debug)]
 pub struct MathData {
+    tags: Vec<TagSpan>,
+    selection_text: std::cell::OnceCell<Rc<str>>,
+    hovered_tag: Cell<Option<usize>>,
+    pressed_tag: Cell<Option<usize>>,
     spans: Vec<MathSpan>,
     cache: RefCell<LayoutCache>,
-    active_link: Rc<Cell<Option<usize>>>,
+    active_link: Cell<Option<usize>>,
+    owner: Cell<Option<gpui::EntityId>>,
 }
 
 impl MathData {
+    fn dismiss(
+        &self,
+        key: &TextKey,
+        handler: &PromptTagHandler,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.pressed_tag.set(None);
+        if self.hovered_tag.take().is_some() {
+            handler(key, PromptTagEvent::Dismiss, window, cx);
+        }
+    }
+
+    pub(super) fn prose(tags: Vec<TagSpan>) -> Self {
+        Self {
+            tags,
+            ..Self::new(Vec::new())
+        }
+    }
+
     pub fn new(spans: Vec<MathSpan>) -> Self {
         Self {
             spans,
+            tags: Vec::new(),
+            selection_text: Default::default(),
+            hovered_tag: Cell::new(None),
+            pressed_tag: Cell::new(None),
             cache: RefCell::new(LayoutCache::default()),
-            active_link: Rc::new(Cell::new(None)),
+            active_link: Cell::new(None),
+            owner: Cell::new(None),
         }
     }
 }
@@ -46,6 +85,12 @@ struct LayoutCache {
     segments: Vec<Segment>,
     flow: Option<(f32, TextAlign, Rc<Flow>)>,
     intrinsic_flow: Option<Rc<Flow>>,
+}
+
+impl FlatText {
+    fn prompt_tags(&self) -> &[TagSpan] {
+        self.prose_flow.as_ref().map_or(&[], |flow| &flow.tags)
+    }
 }
 
 impl LayoutCache {
@@ -102,6 +147,7 @@ enum InlineDecor {
     #[default]
     None,
     Code,
+    Tag(usize),
     Kbd,
     Mark,
     Sup,
@@ -114,16 +160,16 @@ impl InlineDecor {
             Self::Code => CODE_WASH_PAD_X,
             Self::Kbd => KBD_WASH_PAD_X,
             Self::Mark => MARK_WASH_PAD_X,
-            Self::None | Self::Sup | Self::Sub => 0.0,
+            Self::None | Self::Sup | Self::Sub | Self::Tag(_) => 0.0,
         }
     }
 
     fn has_pill(self) -> bool {
-        matches!(self, Self::Code | Self::Kbd | Self::Mark)
+        matches!(self, Self::Tag(_) | Self::Code | Self::Kbd | Self::Mark)
     }
 
     fn is_inline_box(self) -> bool {
-        matches!(self, Self::Code | Self::Kbd)
+        matches!(self, Self::Tag(_) | Self::Code | Self::Kbd)
     }
 }
 
@@ -173,6 +219,8 @@ struct Flow {
     kbd_pills: Vec<Bounds<Pixels>>,
     /// Precomputed `<mark>` highlight pill bounds in flow-local coordinates.
     mark_pills: Vec<Bounds<Pixels>>,
+    /// (tag index, local bounds, first wrapped line) in reading order.
+    tag_pills: Vec<(usize, Bounds<Pixels>, bool)>,
     size: Size<Pixels>,
 }
 
@@ -189,6 +237,38 @@ impl Geometry {
             .borrow()
             .as_ref()
             .map_or_else(Bounds::default, |(bounds, _)| *bounds)
+    }
+
+    fn tag_at(&self, position: Point<Pixels>) -> Option<(usize, Bounds<Pixels>)> {
+        let frame = self.0.borrow();
+        let (bounds, flow) = frame.as_ref()?;
+        let local = position - bounds.origin;
+        let start = flow
+            .tag_pills
+            .partition_point(|(_, rect, _)| rect.bottom() < local.y);
+        flow.tag_pills[start..]
+            .iter()
+            .take_while(|(_, rect, _)| rect.top() <= local.y)
+            .find(|(_, rect, _)| rect.contains(&local))
+            .map(|(index, rect, _)| (*index, Bounds::new(bounds.origin + rect.origin, rect.size)))
+    }
+
+    pub(super) fn tag_range_at(&self, position: Point<Pixels>) -> Option<Range<usize>> {
+        let (index, _) = self.tag_at(position)?;
+        let frame = self.0.borrow();
+        let (_, flow) = frame.as_ref()?;
+        flow.fragments
+            .iter()
+            .find(|f| f.decor == InlineDecor::Tag(index))
+            .map(|f| f.range.clone())
+    }
+
+    fn tag_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
+        let frame = self.0.borrow();
+        let (bounds, flow) = frame.as_ref()?;
+        let pos = flow.tag_pills.partition_point(|(i, _, _)| *i < index);
+        let (i, rect, _) = flow.tag_pills.get(pos)?;
+        (*i == index).then(|| Bounds::new(bounds.origin + rect.origin, rect.size))
     }
 
     fn formula_at(&self, position: Point<Pixels>) -> Option<usize> {
@@ -242,10 +322,12 @@ impl Geometry {
             {
                 let range = &fragment.range;
                 let offset = match &fragment.content {
-                    FragmentContent::Text(line) => {
+                    FragmentContent::Text(line)
+                        if !matches!(fragment.decor, InlineDecor::Tag(_)) =>
+                    {
                         range.start + line.closest_index_for_x(px(x - fragment.text_offset_x))
                     }
-                    FragmentContent::Formula(_) => {
+                    FragmentContent::Formula(_) | FragmentContent::Text(_) => {
                         if x < fragment.width / 2.0 {
                             range.start
                         } else {
@@ -265,21 +347,29 @@ impl Geometry {
             return Vec::new();
         };
         let mut rects: Vec<Bounds<Pixels>> = Vec::new();
-        for fragment in &flow.fragments {
+        let first = flow
+            .fragments
+            .partition_point(|fragment| fragment.range.end <= range.start);
+        for fragment in flow.fragments[first..]
+            .iter()
+            .take_while(|fragment| fragment.range.start < range.end)
+        {
             let start = range.start.max(fragment.range.start);
             let end = range.end.min(fragment.range.end);
             if start >= end {
                 continue;
             }
             let (left, right) = match &fragment.content {
-                FragmentContent::Text(line) => {
+                FragmentContent::Text(line) if !matches!(fragment.decor, InlineDecor::Tag(_)) => {
                     let offset = px(fragment.text_offset_x);
                     (
                         offset + line.x_for_index(start - fragment.range.start),
                         offset + line.x_for_index(end - fragment.range.start),
                     )
                 }
-                FragmentContent::Formula(_) => (px(0.0), px(fragment.width)),
+                FragmentContent::Formula(_) | FragmentContent::Text(_) => {
+                    (px(0.0), px(fragment.width))
+                }
             };
             let rect = Bounds::new(
                 bounds.origin + point(fragment.origin.x + left, px(fragment.row_top)),
@@ -308,6 +398,10 @@ pub(super) fn element(
 ) -> AnyElement {
     let geometry = Geometry::default();
     let has_links = !flat.links.is_empty();
+    let tag_handler = ctx
+        .prompt_tag_handler
+        .as_ref()
+        .filter(|_| !flat.prompt_tags().is_empty());
     let has_menu = has_math && ctx.math_menu.is_some();
 
     let body = MathText {
@@ -325,7 +419,7 @@ pub(super) fn element(
     // Fast stateless path for ordinary prose paragraphs without links or math
     // context menus: avoids per-frame `format!()` allocation and GPUI stateful
     // element ID registration.
-    if !has_links && !has_menu {
+    if !has_links && !has_menu && tag_handler.is_none() {
         return div()
             .w_full()
             .min_w_0()
@@ -342,8 +436,7 @@ pub(super) fn element(
     if has_links {
         // Keep link activation in source coordinates, exactly like selection.
         // A focused paragraph cycles its links with arrows and opens with Enter.
-        let focused_link = data.active_link.clone();
-        let links = flat.links.clone();
+        let link_flat = flat.clone();
         let handler = ctx.link_handler.clone();
         let hit = geometry.clone();
         let selection = ctx.selection.clone();
@@ -354,7 +447,7 @@ pub(super) fn element(
             let index = hit
                 .index_for_position(event.position)
                 .unwrap_or_else(|index| index);
-            if let Some((_, url)) = links.iter().find(|(range, _)| {
+            if let Some((_, url)) = link_flat.links.iter().find(|(range, _)| {
                 range.contains(&index)
                     && hit
                         .range_rects(range)
@@ -368,28 +461,74 @@ pub(super) fn element(
                 }
             }
         });
-        let links = flat.links.clone();
-        let handler = ctx.link_handler.clone();
+    }
+    if has_links || tag_handler.is_some() {
+        let keys = key.clone();
+        let hit = geometry.clone();
+        let links = ctx.link_handler.clone();
+        let flat = flat.clone();
+        let data = data.clone();
+        let handler = tag_handler.cloned();
         wrapper = wrapper.on_key_down(move |event, window, cx| {
-            let current = focused_link.get().unwrap_or(0).min(links.len() - 1);
-            match event.keystroke.key.as_str() {
-                "right" | "down" => focused_link.set(Some((current + 1) % links.len())),
-                "left" | "up" => focused_link.set(Some((current + links.len() - 1) % links.len())),
-                "home" => focused_link.set(Some(0)),
-                "end" => focused_link.set(Some(links.len() - 1)),
-                "escape" => focused_link.set(None),
-                "enter" | "space" => {
-                    let url = &links[current].1;
+            let key = event.keystroke.key.as_str();
+            if key == "tab" || key == "escape" {
+                data.active_link.set(None);
+                if let Some(handler) = &handler {
+                    data.dismiss(&keys, handler, window, cx);
+                }
+                if key == "tab" {
+                    return;
+                }
+            } else {
+                let targets = flat.prompt_tags();
+                let count = targets.len() + flat.links.len();
+                let current = data
+                    .active_link
+                    .get()
+                    .map(|i| i + targets.len())
+                    .or(data.hovered_tag.get())
+                    .unwrap_or(0)
+                    .min(count - 1);
+                let next = match key {
+                    "right" | "down" => (current + 1) % count,
+                    "left" | "up" => (current + count - 1) % count,
+                    "home" => 0,
+                    "end" => count - 1,
+                    "enter" | "space" => current,
+                    _ => return,
+                };
+                let activate = matches!(key, "enter" | "space");
+                if let Some(span) = targets.get(next) {
+                    if let Some(handler) = &handler
+                        && let Some(rect) = hit.tag_bounds(next)
+                    {
+                        data.active_link.set(None);
+                        data.hovered_tag.set(Some(next));
+                        handler(&keys, PromptTagEvent::Preview(&span.tag, rect), window, cx);
+                        if activate {
+                            handler(&keys, PromptTagEvent::Open(&span.tag), window, cx);
+                        }
+                    }
+                } else {
                     if let Some(handler) = &handler {
-                        handler(url, window, cx);
-                    } else if crate::md::host::external(url) {
-                        cx.open_url(url);
+                        data.dismiss(&keys, handler, window, cx);
+                    }
+                    let index = next - targets.len();
+                    data.active_link.set(Some(index));
+                    if activate {
+                        let url = &flat.links[index].1;
+                        if let Some(handler) = &links {
+                            handler(url, window, cx);
+                        } else if crate::md::host::external(url) {
+                            cx.open_url(url);
+                        }
                     }
                 }
-                _ => return,
             }
             cx.stop_propagation();
-            cx.notify(window.current_view());
+            if let Some(owner) = data.owner.get() {
+                cx.notify(owner);
+            }
         });
     }
     if has_menu && let Some(menu) = &ctx.math_menu {
@@ -447,6 +586,77 @@ pub(super) fn element(
         )))
         .tab_group()
         .tab_index(0)
+        .when_some(tag_handler, |element, handler| {
+            let handler = handler.clone();
+            let selection = ctx.selection.clone();
+            element
+                .role(gpui::Role::Group)
+                .aria_label(flat.text.clone())
+                // GPUI normally sends a synthetic hover leave on keypress.
+                // It must not clear the tag just selected with the keyboard.
+                .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                .on_mouse_move({
+                    let (hit, data, key, flat, handler) = (
+                        geometry.clone(),
+                        data.clone(),
+                        key.clone(),
+                        flat.clone(),
+                        handler.clone(),
+                    );
+                    move |event, window, cx| {
+                        let next = (!event.dragging())
+                            .then(|| hit.tag_at(event.position))
+                            .flatten();
+                        if let Some((index, rect)) = next {
+                            if data.hovered_tag.replace(Some(index)) != Some(index) {
+                                data.active_link.set(None);
+                                handler(
+                                    &key,
+                                    PromptTagEvent::Preview(&flat.prompt_tags()[index].tag, rect),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            data.dismiss(&key, &handler, window, cx);
+                        }
+                    }
+                })
+                .on_hover({
+                    let (data, key, handler) = (data.clone(), key.clone(), handler.clone());
+                    move |hovered, window, cx| {
+                        if !*hovered {
+                            data.dismiss(&key, &handler, window, cx);
+                        }
+                    }
+                })
+                .on_scroll({
+                    let (data, key, handler) = (data.clone(), key.clone(), handler.clone());
+                    move |_, window, cx| data.dismiss(&key, &handler, window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, {
+                    let (hit, data) = (geometry.clone(), data.clone());
+                    move |event, _, _| {
+                        data.pressed_tag
+                            .set(hit.tag_at(event.position).map(|(index, _)| index))
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                    if let Some(index) = data.pressed_tag.take()
+                        && selection.selection.borrow().is_empty()
+                        && geometry
+                            .tag_at(event.position)
+                            .is_some_and(|(i, _)| i == index)
+                    {
+                        handler(
+                            &key,
+                            PromptTagEvent::Open(&flat.prompt_tags()[index].tag),
+                            window,
+                            cx,
+                        );
+                    }
+                })
+        })
         .when(has_links, |element| {
             element.border_1().border_color(gpui::transparent_black())
         })
@@ -607,11 +817,18 @@ impl Element for MathText {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // GPUI only exposes the rendering view while laying out or painting,
+        // not later when the paragraph receives a keyboard event.
+        self.data.owner.set(Some(window.current_view()));
         // Always register geometry in document order so drag-selection across a
         // tall message remains continuous even when parts are scrolled away.
         self.selection.registry.borrow_mut().push(RegisteredText {
             key: self.key.clone(),
-            text: Rc::from(self.flat.text.as_ref()),
+            text: self
+                .data
+                .selection_text
+                .get_or_init(|| Rc::from(self.flat.text.as_ref()))
+                .clone(),
             block_break: self.block_break,
             geometry: TextGeometry::Math(self.geometry.clone()),
         });
@@ -636,6 +853,29 @@ impl Element for MathText {
         };
 
         if let Some((_, flow)) = self.geometry.0.borrow().as_ref() {
+            if !flow.tag_pills.is_empty() {
+                let theme = Theme::current(cx);
+                let hovered = self.data.hovered_tag.get();
+                let tags = self.flat.prompt_tags();
+                let start = flow
+                    .tag_pills
+                    .partition_point(|(_, rect, _)| bounds.top() + rect.bottom() < clip.top());
+                for &(index, local, first) in &flow.tag_pills[start..] {
+                    let rect = Bounds::new(bounds.origin + local.origin, local.size);
+                    if rect.top() > clip.bottom() {
+                        break;
+                    }
+                    let tag = &tags[index].tag;
+                    inline_tags::paint_tag_row(
+                        rect,
+                        first.then_some(tag.icon),
+                        theme.tag_palette(tag.tone),
+                        hovered == Some(index),
+                        window,
+                        cx,
+                    );
+                }
+            }
             for local_pill in &flow.mark_pills {
                 let rect = Bounds::new(bounds.origin + local_pill.origin, local_pill.size);
                 if rect.intersects(&clip) {
@@ -726,11 +966,13 @@ impl Element for MathText {
         }
         let has_veil = !self.veil_spans.is_empty();
         if let Some((_, flow)) = self.geometry.0.borrow().as_ref() {
-            for fragment in &flow.fragments {
-                let row_top = bounds.origin.y + px(fragment.row_top);
-                let row_bottom = row_top + px(fragment.row_height);
-                if row_bottom < clip.top() || row_top > clip.bottom() {
-                    continue;
+            // Rich user prompts can be many screens tall inside their own scrollable bubble.
+            let first = flow.fragments.partition_point(|fragment| {
+                bounds.top() + px(fragment.row_top + fragment.row_height) < clip.top()
+            });
+            for fragment in &flow.fragments[first..] {
+                if bounds.top() + px(fragment.row_top) > clip.bottom() {
+                    break;
                 }
                 let origin = bounds.origin + fragment.origin;
                 match &fragment.content {
@@ -760,7 +1002,7 @@ impl Element for MathText {
                                 );
                             } else {
                                 let runs = apply_veil(
-                                    slice_runs(&self.flat.runs, fragment.range.clone()),
+                                    RunCursor::new(&self.flat.runs).slice(fragment.range.clone()),
                                     &local_veil,
                                 );
                                 let veiled = window.text_system().shape_line(
@@ -869,16 +1111,39 @@ fn is_closing_glue(ch: char) -> bool {
     )
 }
 
-fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
-    let mut start = 0;
-    runs.iter()
-        .filter_map(|run| {
-            let end = start + run.len;
-            let len = end.min(range.end).saturating_sub(start.max(range.start));
-            start = end;
-            (len > 0).then(|| TextRun { len, ..run.clone() })
-        })
-        .collect()
+/// Segment ranges are visited in source order. Advance once through the
+/// source styles instead of walking every run between each pair of tags.
+struct RunCursor<'a> {
+    runs: &'a [TextRun],
+    start: usize,
+}
+
+impl<'a> RunCursor<'a> {
+    fn new(runs: &'a [TextRun]) -> Self {
+        Self { runs, start: 0 }
+    }
+
+    fn slice(&mut self, range: Range<usize>) -> Vec<TextRun> {
+        let mut result = Vec::new();
+        while let Some(run) = self.runs.first() {
+            if self.start >= range.end {
+                break;
+            }
+            let end = self.start + run.len;
+            let len = end
+                .min(range.end)
+                .saturating_sub(self.start.max(range.start));
+            if len > 0 {
+                result.push(TextRun { len, ..run.clone() });
+            }
+            if end > range.end {
+                break;
+            }
+            self.runs = &self.runs[1..];
+            self.start = end;
+        }
+        result
+    }
 }
 
 /// Precompute UAX #14 break offsets paired with their exact x-advance inside
@@ -995,16 +1260,26 @@ fn segments(
             }
         }
     }
+    // The parser only annotates plain runs, so tags cannot overlap a formula
+    // or an existing decoration. Do not search the other tags for each one.
+    let tags = flat.prompt_tags();
+    specials.extend(
+        tags.iter()
+            .enumerate()
+            .map(|(index, tag)| SpecialSpan::Decor(InlineDecor::Tag(index), tag.range.clone())),
+    );
     specials.sort_by_key(|span| span.range().start);
 
     let mut out = Vec::with_capacity(specials.len() * 2 + 1);
     let mut offset = 0;
+    let mut runs = RunCursor::new(&flat.runs);
     for special in specials {
         let range = special.range().clone();
         if range.start > offset {
             push_text_segments(
                 &mut out,
-                flat,
+                &flat.text,
+                &mut runs,
                 offset..range.start,
                 font_size,
                 line_height,
@@ -1032,7 +1307,8 @@ fn segments(
                 } else {
                     push_text_segments(
                         &mut out,
-                        flat,
+                        &flat.text,
+                        &mut runs,
                         math_range.clone(),
                         font_size,
                         line_height,
@@ -1049,6 +1325,39 @@ fn segments(
                 let prev_char = flat.text[..decor_range.start].chars().next_back();
                 let next_char = flat.text[decor_range.end..].chars().next();
                 let (seg_font_size, margin_left, margin_right, y_offset) = match decor {
+                    InlineDecor::Tag(index) => {
+                        let span = &tags[index];
+                        let label = &span.tag.label;
+                        let mut run = flat.runs[span.run].clone();
+                        run.len = label.len();
+                        // Shape the short label once, keeping the full source range
+                        // for selection, find-in-page, and copy.
+                        let line = window.text_system().shape_line(
+                            label.clone().into(),
+                            px(font_size),
+                            &[run],
+                            None,
+                        );
+                        let (left, right) = inline_tags::readonly_padding(px(font_size));
+                        out.push(Segment {
+                            width: f32::from(left + line.width() + right),
+                            range: decor_range.clone(),
+                            content: SegmentContent::Text {
+                                line,
+                                breaks: Vec::new(),
+                                glue_prev: false,
+                                glue_next: false,
+                            },
+                            ascent: line_height * 0.8,
+                            descent: line_height * 0.2,
+                            pill_margin_left: f32::from(left),
+                            pill_margin_right: f32::from(right),
+                            decor,
+                            y_offset: 0.0,
+                        });
+                        offset = decor_range.end;
+                        continue;
+                    }
                     InlineDecor::Code => {
                         let ml = match prev_char {
                             None => 0.0,
@@ -1092,7 +1401,8 @@ fn segments(
                 };
                 push_text_segments(
                     &mut out,
-                    flat,
+                    &flat.text,
+                    &mut runs,
                     decor_range.clone(),
                     seg_font_size,
                     line_height,
@@ -1109,7 +1419,8 @@ fn segments(
     if offset < flat.text.len() {
         push_text_segments(
             &mut out,
-            flat,
+            &flat.text,
+            &mut runs,
             offset..flat.text.len(),
             font_size,
             line_height,
@@ -1129,7 +1440,8 @@ fn segments(
 #[allow(clippy::too_many_arguments)]
 fn push_text_segments(
     out: &mut Vec<Segment>,
-    flat: &FlatText,
+    source: &str,
+    runs: &mut RunCursor<'_>,
     range: Range<usize>,
     font_size: f32,
     line_height: f32,
@@ -1145,11 +1457,11 @@ fn push_text_segments(
     let first_seg_index = out.len();
     let pad_x = decor.pill_pad_x();
     let mut start = range.start;
-    for part in flat.text[range.clone()].split_inclusive('\n') {
+    for part in source[range.clone()].split_inclusive('\n') {
         let text = part.trim_end_matches('\n');
         if !text.is_empty() {
             let end = start + text.len();
-            let runs = slice_runs(&flat.runs, start..end);
+            let runs = runs.slice(start..end);
             let line = window.text_system().shape_line(
                 SharedString::from(text.to_owned()),
                 px(font_size),
@@ -1664,8 +1976,11 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                     ascent = ascent.max(seg.ascent);
                     descent = descent.max(seg.descent);
                     flow.fragments.push(Fragment {
-                        range: (seg.range.start + piece.start_byte)
-                            ..(seg.range.start + piece.end_byte),
+                        range: if matches!(seg.decor, InlineDecor::Tag(_)) {
+                            seg.range.clone()
+                        } else {
+                            (seg.range.start + piece.start_byte)..(seg.range.start + piece.end_byte)
+                        },
                         content: FragmentContent::Text(piece_line),
                         width: piece.width,
                         ascent: seg.ascent,
@@ -1717,6 +2032,17 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
     let mut mark_pills: Vec<Bounds<Pixels>> = Vec::new();
     for fragment in &flow.fragments {
         if !fragment.decor.has_pill() {
+            continue;
+        }
+        if let InlineDecor::Tag(index) = fragment.decor {
+            let first = fragment.pill_margin_left > 0.0;
+            let last = fragment.pill_margin_right > 0.0;
+            let row = Bounds::new(
+                point(fragment.origin.x, px(fragment.row_top)),
+                size(px(fragment.width), px(fragment.row_height)),
+            );
+            flow.tag_pills
+                .push((index, inline_tags::pill_bounds(row, first, last), first));
             continue;
         }
         let pill_left = fragment.origin.x + px(fragment.pill_margin_left);

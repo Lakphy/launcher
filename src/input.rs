@@ -18,6 +18,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(crate) use path_tags::PathCursor;
 pub use path_tags::{HoveredPathTag, HoveredTagPayload, SemanticTag, SemanticTagInfo};
 
 use crate::theme::{Theme, sp};
@@ -1119,42 +1120,27 @@ impl TextInput {
             self.set_hovered_path_tag(None, cx);
             return;
         }
-        let next = self.hit_path_tag(position).and_then(|(layout, over_close)| {
-            let payload = match layout.source {
-                path_tags::InlineTagSource::Path(index) => {
-                    let (_, attachment) = self.path_spans.get(index)?;
-                    HoveredTagPayload::Attachment(attachment.clone())
-                }
-                path_tags::InlineTagSource::Semantic(index) => {
-                    let tag = self.semantic_tags.get(index)?;
-                    match &tag.info {
-                        SemanticTagInfo::Command {
-                            name,
-                            scope,
-                            argument_hint,
-                            description,
-                        } => HoveredTagPayload::Command {
-                            name: name.clone(),
-                            scope: *scope,
-                            argument_hint: argument_hint.clone(),
-                            description: description.clone(),
-                        },
-                        SemanticTagInfo::Mention { path, is_dir } => HoveredTagPayload::Mention {
-                            path: path.clone(),
-                            is_dir: *is_dir,
-                        },
+        let next = self
+            .hit_path_tag(position)
+            .and_then(|(layout, over_close)| {
+                let payload = match layout.source {
+                    path_tags::InlineTagSource::Path(index) => {
+                        let (_, attachment) = self.path_spans.get(index)?;
+                        HoveredTagPayload::Attachment(attachment.clone())
                     }
-                }
-            };
-            Some(HoveredPathTag {
-                id: layout.id.clone(),
-                tone: layout.tone,
-                icon: layout.icon,
-                bounds: layout.anchor_bounds(),
-                over_close,
-                payload,
-            })
-        });
+                    path_tags::InlineTagSource::Semantic(index) => {
+                        self.semantic_tags.get(index)?.info.clone().into()
+                    }
+                };
+                Some(HoveredPathTag {
+                    id: layout.id.clone(),
+                    tone: layout.tone,
+                    icon: layout.icon,
+                    bounds: layout.anchor_bounds(),
+                    over_close,
+                    payload,
+                })
+            });
         self.set_hovered_path_tag(next, cx);
     }
 
@@ -3137,6 +3123,7 @@ impl InputElement {
 }
 
 struct InputLayoutState {
+    tags: Vec<path_tags::PathTagLayout>,
     text: StyledText,
     text_layout_state: (),
     content: SharedString,
@@ -3245,10 +3232,10 @@ fn input_text_runs_with_tags(
         .filter_map(|boundary| {
             let start = boundary[0];
             let end = boundary[1];
-            let tag_color = tag_colors.get(
-                tag_colors.partition_point(|(range, _)| range.end <= start),
-            ).filter(|(range, _)| range.start <= start && range.end >= end)
-            .map(|(_, color)| *color);
+            let tag_color = tag_colors
+                .get(tag_colors.partition_point(|(range, _)| range.end <= start))
+                .filter(|(range, _)| range.start <= start && range.end >= end)
+                .map(|(_, color)| *color);
             let token_index = highlight.partition_point(|(range, _)| range.end <= start);
             let color = tag_color.unwrap_or_else(|| {
                 highlight
@@ -3316,15 +3303,17 @@ impl Element for InputElement {
             |r: &Range<usize>| input.display_offset(r.start)..input.display_offset(r.end);
         let selected = display_range(&input.selected_range);
         let marked = input.marked_range.as_ref().map(display_range);
-        let (display_text, text_color, selected_range, marked_range) = if content_is_empty {
-            (input.placeholder.clone(), theme.text_ghost, None, None)
-        } else {
+        let (display_text, text_color, selected_range, marked_range, tags) = if content_is_empty {
             (
-                input.display_text(),
-                style.color,
-                Some(&selected),
-                marked.as_ref(),
+                input.placeholder.clone(),
+                theme.text_ghost,
+                None,
+                None,
+                Vec::new(),
             )
+        } else {
+            let (text, tags) = path_tags::display_for_layout(input);
+            (text, style.color, Some(&selected), marked.as_ref(), tags)
         };
         let base_run = TextRun {
             len: display_text.len(),
@@ -3347,20 +3336,10 @@ impl Element for InputElement {
                 active_color: theme.warning.opacity(0.5),
             }
         };
-        let mut tag_colors = Vec::new();
-        if !content_is_empty && !input.password && input.has_inline_tags() {
-            for (span, item) in &input.path_spans {
-                let disp = display_range(span);
-                let palette = theme.tag_palette(path_tags::attachment_tone(item));
-                tag_colors.push((disp, palette.text));
-            }
-            for tag in &input.semantic_tags {
-                let disp = display_range(&tag.range);
-                let palette = theme.tag_palette(tag.tone);
-                tag_colors.push((disp, palette.text));
-            }
-            tag_colors.sort_by_key(|(range, _)| range.start);
-        }
+        let tag_colors: Vec<_> = tags
+            .iter()
+            .map(|tag| (tag.display_range.clone(), theme.tag_palette(tag.tone).text))
+            .collect();
         let runs = input_text_runs_with_tags(
             display_text.len(),
             base_run,
@@ -3381,6 +3360,7 @@ impl Element for InputElement {
         (
             layout_id,
             InputLayoutState {
+                tags,
                 text,
                 text_layout_state,
                 content: content_snapshot,
@@ -3478,42 +3458,12 @@ impl Element for InputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, visually_focused, inline_tags_snapshot, hovered_tag) = {
+        let mut tag_layouts = std::mem::take(&mut layout_state.tags);
+        let (focus_handle, visually_focused, hovered_tag) = {
             let input = self.input.read(cx);
-            let mut tags = Vec::new();
-            if !input.password && input.has_inline_tags() {
-                for (index, (span, item)) in input.path_spans.iter().enumerate() {
-                    let disp = input.display_offset(span.start)..input.display_offset(span.end);
-                    let id = item
-                        .tag
-                        .as_ref()
-                        .map(|tag| tag.id.clone())
-                        .unwrap_or_else(|| format!("path-{index}-{}", span.start));
-                    tags.push((
-                        path_tags::InlineTagSource::Path(index),
-                        id,
-                        disp,
-                        path_tags::attachment_tone(item),
-                        path_tags::tag_icon(item),
-                    ));
-                }
-                for (index, tag) in input.semantic_tags.iter().enumerate() {
-                    let disp =
-                        input.display_offset(tag.range.start)..input.display_offset(tag.range.end);
-                    tags.push((
-                        path_tags::InlineTagSource::Semantic(index),
-                        tag.id.clone(),
-                        disp,
-                        tag.tone,
-                        tag.icon,
-                    ));
-                }
-                tags.sort_by_key(|(_, _, disp, _, _)| disp.start);
-            }
             (
                 input.focus_handle.clone(),
                 input.is_visually_focused(window),
-                tags,
                 input.hovered_path_tag.clone(),
             )
         };
@@ -3550,7 +3500,7 @@ impl Element for InputElement {
                 }
             }
         });
-        if !inline_tags_snapshot.is_empty() || hovered_tag.is_some() {
+        if !tag_layouts.is_empty() || hovered_tag.is_some() {
             window.on_mouse_event({
                 let input = self.input.clone();
                 move |_: &MouseExitEvent, phase, _, cx| {
@@ -3562,45 +3512,16 @@ impl Element for InputElement {
         }
         let text_layout = layout_state.text.layout().clone();
         let theme = Theme::current(cx);
-        let mut tag_layouts = Vec::with_capacity(inline_tags_snapshot.len());
-        if !inline_tags_snapshot.is_empty() {
-            for (source, id, disp, tone, icon_path) in &inline_tags_snapshot {
-                let rects = path_tags::pill_rects(&text_layout, disp.clone());
-                if rects.is_empty() {
-                    continue;
-                }
-                let close_bounds = path_tags::close_button_bounds(*rects.last().unwrap());
-                let is_hovered = hovered_tag.as_ref().is_some_and(|tag| tag.id == *id);
-                let palette = theme.tag_palette(*tone);
-                let bg = if is_hovered {
-                    palette.bg_hover
-                } else {
-                    palette.bg
-                };
-                let border = if is_hovered {
-                    palette.border_hover
-                } else {
-                    palette.border
-                };
-                for &rect in &rects {
-                    window.paint_quad(quad(
-                        rect,
-                        px(5.0),
-                        bg,
-                        px(1.0),
-                        border,
-                        BorderStyle::Solid,
-                    ));
-                }
-                tag_layouts.push(path_tags::PathTagLayout {
-                    source: *source,
-                    id: id.clone(),
-                    tone: *tone,
-                    icon: icon_path,
-                    rects,
-                    close_bounds,
-                });
-            }
+        path_tags::layout_pills(&text_layout, &mut tag_layouts);
+        for layout in &tag_layouts {
+            inline_tags::paint_tag(
+                &layout.rects,
+                layout.icon,
+                theme.tag_palette(layout.tone),
+                hovered_tag.as_ref().is_some_and(|tag| tag.id == layout.id),
+                window,
+                cx,
+            );
         }
         layout_state.text.paint(
             None,
@@ -3612,30 +3533,16 @@ impl Element for InputElement {
             cx,
         );
         if !tag_layouts.is_empty() {
-            let icon_size = px(11.5);
             let close_icon_size = px(8.5);
+            let clip = window.content_mask().bounds;
             for layout in &tag_layouts {
+                if !layout.close_bounds.intersects(&clip) {
+                    continue;
+                }
                 let is_hovered = hovered_tag.as_ref().is_some_and(|tag| tag.id == layout.id);
                 let over_close =
                     is_hovered && hovered_tag.as_ref().is_some_and(|tag| tag.over_close);
                 let palette = theme.tag_palette(layout.tone);
-                if let Some(&first) = layout.rects.first() {
-                    let icon_bounds = Bounds::new(
-                        point(
-                            first.left() + px(5.5),
-                            first.top() + (first.size.height - icon_size) * 0.5,
-                        ),
-                        size(icon_size, icon_size),
-                    );
-                    let _ = window.paint_svg(
-                        icon_bounds,
-                        SharedString::new_static(layout.icon),
-                        None,
-                        TransformationMatrix::unit(),
-                        palette.icon,
-                        cx,
-                    );
-                }
                 if over_close {
                     window.paint_quad(quad(
                         layout.close_bounds,
@@ -5478,7 +5385,10 @@ mod tests {
         let (pill_center, close_center) = cx.read_entity(&composer, |composer, cx| {
             let input = composer.input.read(cx);
             let layout = &input.last_path_tag_layouts[0];
-            (layout.anchor_bounds().center(), layout.close_bounds.center())
+            (
+                layout.anchor_bounds().center(),
+                layout.close_bounds.center(),
+            )
         });
 
         // Hovering the pill emits a hover event with its id and bounds.
@@ -6002,4 +5912,5 @@ mod tests {
     }
 }
 
+pub(crate) mod inline_tags;
 mod path_tags;

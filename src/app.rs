@@ -19,7 +19,7 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::composer_complete::{FileEntry, SlashCommand};
+use crate::composer_complete::SlashCommand;
 use crate::computer_use::{
     ComputerPermissions, ComputerTarget, ComputerUsePhase, ComputerUseState,
 };
@@ -1287,9 +1287,9 @@ pub struct Launcher {
     slash_command_index_key: Option<(ProviderKind, PathBuf, Option<String>)>,
     slash_command_index_loading: bool,
     /// Workspace file index per project root, for `@` mentions.
-    mention_files: QueryCache<PathBuf, Vec<FileEntry>>,
+    mention_files: QueryCache<PathBuf, prompt_tags::MentionFiles>,
     mention_requests: DiscoveryRequests<PathBuf>,
-    mention_file_index: Arc<Vec<FileEntry>>,
+    mention_file_index: Arc<prompt_tags::MentionFiles>,
     mention_file_index_generation: u64,
     mention_file_index_path: Option<PathBuf>,
     mention_file_index_loading: bool,
@@ -1512,8 +1512,8 @@ pub struct Launcher {
     /// render can notice a drag starting and ending.
     transcript_scrollbar_dragging: Cell<bool>,
     transcript_layout_width: Cell<Pixels>,
-    /// Parsed markdown per assistant message, keeping each response's
-    /// incremental parse and flattened blocks alive across frames.
+    /// Cached user annotations and incremental assistant Markdown, keyed
+    /// by message ID so visible rows reuse their parsed and shaped blocks.
     message_markdown: RefCell<HashMap<Uuid, MarkdownView>>,
     /// Monotonic access stamps for LRU eviction of off-screen `message_markdown`
     /// views so ultra-long single sessions stay memory-bounded.
@@ -1542,6 +1542,7 @@ pub struct Launcher {
     /// callback knows about the active workspace; the renderer deliberately
     /// does not.
     markdown_link_handler: md::render::LinkHandler,
+    prompt_tag_handler: md::render::PromptTagHandler,
     /// Transcript-wide text selection, spanning messages and tool output.
     transcript_selection: TranscriptSelection,
     /// Programmatic focus for the transcript canvas. Clicking the transcript
@@ -1596,6 +1597,7 @@ mod host_picker;
 mod host_preview;
 mod image_preview;
 mod project_picker;
+mod prompt_tags;
 mod provider_editors;
 mod provider_page;
 mod quit;
@@ -2276,7 +2278,11 @@ impl Launcher {
             cx.subscribe(
                 &composer,
                 |this: &mut Self, _, event: &PathTagHoverEvent, cx| {
-                    this.set_composer_tag_hover(event.0.clone(), cx);
+                    // A delayed leave from the editor can follow a hover in
+                    // the transcript. Only its owner can close a preview.
+                    if event.0.is_some() || !this.has_prompt_tag_preview() {
+                        this.set_composer_tag_hover(event.0.clone(), cx);
+                    }
                 },
             )
             .detach();
@@ -2631,7 +2637,7 @@ impl Launcher {
                 slash_command_index_loading: false,
                 mention_files: QueryCache::new(MAX_CACHED_WORKSPACES),
                 mention_requests: DiscoveryRequests::new(),
-                mention_file_index: Arc::new(Vec::new()),
+                mention_file_index: Arc::default(),
                 mention_file_index_generation: 0,
                 mention_file_index_path: None,
                 mention_file_index_loading: false,
@@ -2779,6 +2785,7 @@ impl Launcher {
                 tool_outputs: tool_output::Cache::default(),
                 activity_diff_viewports: RefCell::new(HashMap::new()),
                 markdown_link_handler,
+                prompt_tag_handler: Self::make_prompt_tag_handler(cx.entity().downgrade()),
                 transcript_selection: TranscriptSelection::default(),
                 transcript_focus: cx.focus_handle(),
                 transcript_search: None,

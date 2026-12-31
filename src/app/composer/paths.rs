@@ -1,9 +1,7 @@
 use super::*;
 use crate::app::host_picker::HostPickerMode;
-use crate::composer_complete::{CommandScope, FileEntry, SlashCommand};
-use crate::input::{HoveredPathTag, HoveredTagPayload, SemanticTag, SemanticTagInfo};
+use crate::input::{HoveredPathTag, HoveredTagPayload};
 use crate::persistence::ComposerDraftAttachment;
-use crate::theme::TagTone;
 use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
 use gpui::{Anchor, ObjectFit, anchored, deferred, img};
@@ -55,157 +53,6 @@ fn mention_preview_key(root: Option<&Path>, path: &str) -> Option<String> {
     }
 }
 
-fn command_tag_tone(scope: CommandScope) -> TagTone {
-    match scope {
-        CommandScope::Skill => TagTone::Skill,
-        CommandScope::Builtin | CommandScope::Launcher => TagTone::CommandBuiltin,
-        CommandScope::Project | CommandScope::User => TagTone::CommandCustom,
-    }
-}
-
-fn command_tag_icon(scope: CommandScope) -> &'static str {
-    match scope {
-        CommandScope::Skill => "icons/sparkle.svg",
-        CommandScope::Builtin | CommandScope::Launcher => "icons/command.svg",
-        CommandScope::Project | CommandScope::User => "icons/slash.svg",
-    }
-}
-
-fn overlaps_any(range: &Range<usize>, blocked: &[Range<usize>]) -> bool {
-    blocked
-        .iter()
-        .any(|span| span.start < range.end && span.end > range.start)
-}
-
-fn looks_like_file_mention(mention: &str, files: &[FileEntry]) -> Option<bool> {
-    if mention.is_empty() {
-        return None;
-    }
-    if let Some(entry) = files.iter().find(|entry| entry.path == mention) {
-        return Some(entry.is_dir);
-    }
-    let trimmed = mention.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if mention.ends_with('/') {
-        return Some(true);
-    }
-    if trimmed.contains('/')
-        || Path::new(trimmed)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
-    {
-        return Some(false);
-    }
-    None
-}
-
-/// Parse committed slash commands, inline skills, and `@` file mentions into
-/// inline semantic tags. Tokens are only pillified once followed by whitespace
-/// so active typing and autocomplete filtering never jitter.
-///
-/// Only the first non-whitespace token of the composer can pillify session or
-/// custom commands (`Builtin`, `Launcher`, `Project`, `User`); later `/` tokens
-/// pillify `Skill` entries only.
-fn extract_semantic_tags(
-    content: &str,
-    path_ranges: &[Range<usize>],
-    commands: &[SlashCommand],
-    files: &[FileEntry],
-) -> Vec<SemanticTag> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-    let first_non_ws = content.find(|c: char| !c.is_whitespace());
-    let mut tags = Vec::new();
-    let mut cursor = 0;
-    while cursor < content.len() {
-        let Some(ws_rel) = content[cursor..].find(|c: char| !c.is_whitespace()) else {
-            break;
-        };
-        let token_start = cursor + ws_rel;
-        let token_end = content[token_start..]
-            .find(char::is_whitespace)
-            .map_or(content.len(), |idx| token_start + idx);
-        cursor = token_end;
-
-        let followed_by_space =
-            token_end < content.len() && content[token_end..].starts_with(char::is_whitespace);
-        if !followed_by_space {
-            continue;
-        }
-        let token = &content[token_start..token_end];
-        let token_range = token_start..token_end;
-
-        if let Some(raw_name) = token.strip_prefix('/')
-            && !raw_name.is_empty()
-            && !overlaps_any(&token_range, path_ranges)
-        {
-            let at_prompt_start = Some(token_start) == first_non_ws;
-            let matched = commands.iter().find(|cmd| {
-                let scope_allowed = at_prompt_start || cmd.scope == CommandScope::Skill;
-                scope_allowed
-                    && (cmd.name == raw_name
-                        || raw_name
-                            .strip_prefix("skill:")
-                            .is_some_and(|n| cmd.scope == CommandScope::Skill && cmd.name == n))
-            });
-            if let Some(cmd) = matched {
-                tags.push(SemanticTag {
-                    range: token_range,
-                    sigil_len: 1,
-                    id: format!("cmd:{token_start}:{raw_name}"),
-                    tone: command_tag_tone(cmd.scope),
-                    icon: command_tag_icon(cmd.scope),
-                    info: SemanticTagInfo::Command {
-                        name: cmd.name.clone(),
-                        scope: cmd.scope,
-                        argument_hint: cmd.argument_hint.clone(),
-                        description: crate::composer_complete::localized_command_description(cmd),
-                    },
-                });
-                continue;
-            }
-        }
-
-        if let Some(rel_at) = token.find('@') {
-            let at_pos = token_start + rel_at;
-            let boundary_ok = at_pos == 0
-                || content[..at_pos]
-                    .chars()
-                    .next_back()
-                    .is_some_and(crate::composer_complete::is_mention_boundary_before);
-            let range = at_pos..token_end;
-            if !boundary_ok || at_pos + 1 >= token_end || overlaps_any(&range, path_ranges) {
-                continue;
-            }
-            let mention = &content[at_pos + 1..token_end];
-            let Some(is_dir) = looks_like_file_mention(mention, files) else {
-                continue;
-            };
-            let icon = if is_dir {
-                "icons/folder.svg"
-            } else {
-                right_panel::file_icon_for_name(mention.trim_end_matches('/'))
-            };
-            tags.push(SemanticTag {
-                range,
-                sigil_len: 1,
-                id: format!("mention:{at_pos}:{mention}"),
-                tone: TagTone::Mention,
-                icon,
-                info: SemanticTagInfo::Mention {
-                    path: mention.to_owned(),
-                    is_dir,
-                },
-            });
-        }
-    }
-    tags
-}
-
 fn is_text_preview_name(name: &str) -> bool {
     const TEXT_EXTS: &[&str] = &[
         "txt", "md", "markdown", "rst", "csv", "tsv", "log", "rs", "swift", "c", "cpp", "cc", "h",
@@ -213,10 +60,7 @@ fn is_text_preview_name(name: &str) -> bool {
         "json", "jsonc", "yaml", "yml", "toml", "sql", "sh", "zsh", "bash", "py", "rb", "php",
         "lua", "vue", "svelte", "env", "ini", "cfg", "conf", "diff", "patch",
     ];
-    if matches!(
-        name,
-        "README" | "LICENSE" | "Makefile" | "Dockerfile" | "Justfile"
-    ) {
+    if prompt_tags::is_standard_text_file(name) {
         return true;
     }
     Path::new(name)
@@ -968,21 +812,6 @@ impl Launcher {
             },
         )
         .into_any_element()
-    }
-
-    pub(in crate::app) fn sync_composer_semantic_tags(&mut self, cx: &mut Context<Self>) {
-        let (content, path_ranges) = {
-            let composer = self.composer.read(cx);
-            (composer.content(cx).to_owned(), composer.path_span_ranges(cx))
-        };
-        let tags = extract_semantic_tags(
-            &content,
-            &path_ranges,
-            &self.slash_command_index,
-            &self.mention_file_index,
-        );
-        self.composer
-            .update(cx, |composer, cx| composer.set_semantic_tags(tags, cx));
     }
 
     fn cache_composer_tag_preview(&mut self, key: String, value: ComposerTagPreview) {
@@ -1786,88 +1615,6 @@ mod tests {
         let (format, decoded) = decode_image_data_url(&data_url).unwrap();
         assert_eq!(format, gpui::ImageFormat::Png);
         assert_eq!(image_dimensions_label(&decoded).as_deref(), Some("3 × 2"));
-    }
-
-    #[test]
-    fn extract_semantic_tags_distinguishes_skills_commands_and_mentions() {
-        let commands = vec![
-            SlashCommand {
-                name: "find-skills".into(),
-                description: "Discover skills".into(),
-                scope: CommandScope::Skill,
-                argument_hint: Some("<query>".into()),
-                template: None,
-                bridged: false,
-                description_key: None,
-            },
-            SlashCommand {
-                name: "commit".into(),
-                description: "Commit changes".into(),
-                scope: CommandScope::Launcher,
-                argument_hint: None,
-                template: None,
-                bridged: false,
-                description_key: None,
-            },
-            SlashCommand {
-                name: "review".into(),
-                description: "Project review".into(),
-                scope: CommandScope::Project,
-                argument_hint: None,
-                template: None,
-                bridged: false,
-                description_key: None,
-            },
-        ];
-        let files = vec![
-            FileEntry {
-                path: "src/input.rs".into(),
-                is_dir: false,
-            },
-            FileEntry {
-                path: "src/app/".into(),
-                is_dir: true,
-            },
-        ];
-
-        // Mid-typing without trailing space stays plain text for autocomplete.
-        assert!(extract_semantic_tags("/find-skills", &[], &commands, &files).is_empty());
-        assert!(extract_semantic_tags("@src/input.rs", &[], &commands, &files).is_empty());
-
-        // Committed skill + file mention + folder mention get distinct tones.
-        let text = "/find-skills inspect @src/input.rs and @src/app/ please";
-        let tags = extract_semantic_tags(text, &[], &commands, &files);
-        assert_eq!(tags.len(), 3);
-        assert_eq!(tags[0].tone, TagTone::Skill);
-        assert_eq!(tags[0].icon, "icons/sparkle.svg");
-        assert_eq!(&text[tags[0].range.clone()], "/find-skills");
-        assert_eq!(tags[1].tone, TagTone::Mention);
-        assert_eq!(&text[tags[1].range.clone()], "@src/input.rs");
-        assert_eq!(tags[2].tone, TagTone::Mention);
-        assert_eq!(tags[2].icon, "icons/folder.svg");
-
-        // Builtin/Launcher vs Project/User commands get distinct theme tones at prompt start.
-        let builtin = extract_semantic_tags("/commit now", &[], &commands, &files);
-        assert_eq!(builtin[0].tone, TagTone::CommandBuiltin);
-        assert_eq!(builtin[0].icon, "icons/command.svg");
-        let custom = extract_semantic_tags("/review diff", &[], &commands, &files);
-        assert_eq!(custom[0].tone, TagTone::CommandCustom);
-        assert_eq!(custom[0].icon, "icons/slash.svg");
-
-        // Mid-prompt slash only pillifies skills, never session/project commands.
-        let mid_text = "请用 /find-skills 检查一下 /commit 和 /review 以及看看@/Users/test/demo.rs ";
-        let mid_tags = extract_semantic_tags(mid_text, &[], &commands, &files);
-        assert_eq!(mid_tags.len(), 2);
-        assert_eq!(mid_tags[0].tone, TagTone::Skill);
-        assert_eq!(&mid_text[mid_tags[0].range.clone()], "/find-skills");
-        assert_eq!(mid_tags[1].tone, TagTone::Mention);
-        assert_eq!(&mid_text[mid_tags[1].range.clone()], "@/Users/test/demo.rs");
-
-        // Unrecognized slash paths and email addresses are never pillified.
-        assert!(
-            extract_semantic_tags("/usr/local/bin mail user@example.com ", &[], &commands, &files)
-                .is_empty()
-        );
     }
 }
 

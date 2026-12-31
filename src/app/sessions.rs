@@ -1024,6 +1024,9 @@ impl Launcher {
         self.transcript_control_focuses.borrow_mut().clear();
         self.user_message_viewports.borrow_mut().clear();
         self.hovered_response_row = None;
+        if self.has_prompt_tag_preview() {
+            self.composer_tag_hover = None;
+        }
         // Selection belongs to the session being left.
         self.transcript_selection.selection.borrow_mut().clear();
         self.transcript_selection.registry.borrow_mut().clear();

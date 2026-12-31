@@ -178,6 +178,9 @@ fn message_row(
             animate_streaming,
         )
         .with_context_menu(menu.clone());
+    if message.role == MessageRole::User {
+        ctx = ctx.with_prompt_tags(launcher.prompt_tag_handler.clone());
+    }
     if let Some(highlights) = launcher.transcript_search_highlights(message_index) {
         ctx = ctx.with_search_highlights(highlights);
     }
@@ -264,7 +267,16 @@ fn message_view<'a>(
         }
     }
     let view = markdown.entry(message.id).or_default();
-    view.set_text(message.visible_content(), message.streaming);
+    if message.role == MessageRole::User {
+        view.set_prompt(
+            message.visible_content(),
+            &message.attachments,
+            launcher.prompt_tag_revision(),
+            |text, excluded| launcher.sent_semantic_tags(text, excluded),
+        );
+    } else {
+        view.set_text(message.visible_content(), message.streaming);
+    }
     view
 }
 

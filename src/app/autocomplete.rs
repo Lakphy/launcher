@@ -260,13 +260,11 @@ impl Launcher {
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf)
         else {
-            self.slash_command_index = Rc::new(Vec::new());
-            self.slash_command_index_generation =
-                self.slash_command_index_generation.wrapping_add(1);
-            self.slash_command_index_key = None;
+            self.clear_slash_command_index();
             self.slash_command_index_loading = false;
             self.clear_mention_file_index();
             self.composer_autocomplete.results.borrow_mut().take();
+            self.sync_composer_semantic_tags(cx);
             return;
         };
         let provider = self.active_composer_provider();
@@ -279,41 +277,37 @@ impl Launcher {
             .cloned();
 
         let command_key = (provider, project_path.clone(), binary_override.clone());
-        match self
+        let query = self
             .slash_command_requests
-            .read(&mut self.slash_commands, &command_key)
+            .read(&mut self.slash_commands, &command_key);
+        // A pending request can keep this workspace's previous snapshot,
+        // but never show another provider's commands in messages or drafts.
+        if !matches!(query, Query::Ready(_))
+            && self.slash_command_index_key.as_ref() != Some(&command_key)
         {
+            self.clear_slash_command_index();
+        }
+        match query {
             Query::Ready(commands) => {
-                self.slash_command_index = Rc::new(composer_complete::merge_reported_commands(
-                    &commands, &reported,
-                ));
-                self.slash_command_index_generation =
-                    self.slash_command_index_generation.wrapping_add(1);
+                let merged = composer_complete::merge_reported_commands(&commands, &reported);
+                // An unchanged provider report must not invalidate every
+                // visible prompt's annotations during a turn.
+                if self.slash_command_index_key.as_ref() != Some(&command_key)
+                    || *self.slash_command_index != merged
+                {
+                    self.slash_command_index = Rc::new(merged);
+                    self.slash_command_index_generation =
+                        self.slash_command_index_generation.wrapping_add(1);
+                }
                 self.slash_command_index_key = Some(command_key);
                 self.slash_command_index_loading = false;
                 self.composer_autocomplete.results.borrow_mut().take();
             }
             Query::Pending => {
                 self.slash_command_index_loading = true;
-                // A scan for this key is in flight or deferred. Anything drawn
-                // meanwhile must not be another provider's list.
-                if self.slash_command_index_key.as_ref() != Some(&command_key) {
-                    self.slash_command_index = Rc::new(Vec::new());
-                    self.slash_command_index_generation =
-                        self.slash_command_index_generation.wrapping_add(1);
-                    self.slash_command_index_key = None;
-                    self.composer_autocomplete.results.borrow_mut().take();
-                }
             }
             Query::Missing(token) => {
                 self.slash_command_index_loading = true;
-                if self.slash_command_index_key.as_ref() != Some(&command_key) {
-                    self.slash_command_index = Rc::new(Vec::new());
-                    self.slash_command_index_generation =
-                        self.slash_command_index_generation.wrapping_add(1);
-                    self.slash_command_index_key = None;
-                    self.composer_autocomplete.results.borrow_mut().take();
-                }
                 let path = project_path.clone();
                 let origin = self.server.applied_connection();
                 cx.spawn(async move |launcher, cx| {
@@ -387,9 +381,9 @@ impl Launcher {
             }
         }
 
-        // Slash commands also participate in submission. The file index is
-        // only for suggestions, so an invalidation with no @ in the draft
-        // needn't rescan or transfer up to 50,000 paths on every turn.
+        // History uses the available index and path syntax. Only the composer
+        // can trigger discovery: don't rescan or transfer up to 50,000 paths
+        // just because a past message contains a mention.
         if self.mention_files.peek(&project_path).is_none()
             && !self.mention_files.is_loading(&project_path)
             && !has_file_mention(self.composer.read(cx).content(cx))
@@ -402,9 +396,18 @@ impl Launcher {
         self.sync_composer_semantic_tags(cx);
     }
 
+    fn clear_slash_command_index(&mut self) {
+        if self.slash_command_index_key.take().is_some() {
+            self.slash_command_index = Rc::default();
+            self.slash_command_index_generation =
+                self.slash_command_index_generation.wrapping_add(1);
+            self.composer_autocomplete.results.borrow_mut().take();
+        }
+    }
+
     fn clear_mention_file_index(&mut self) {
         if self.mention_file_index_path.take().is_some() {
-            self.mention_file_index = Arc::new(Vec::new());
+            self.mention_file_index = Arc::default();
             self.mention_file_index_generation = self.mention_file_index_generation.wrapping_add(1);
         }
         self.mention_file_index_loading = false;
@@ -519,10 +522,15 @@ impl Launcher {
     }
 
     fn refresh_mention_files(&mut self, project_path: PathBuf, cx: &mut Context<Self>) {
-        match self
+        let query = self
             .mention_requests
-            .read(&mut self.mention_files, &project_path)
+            .read(&mut self.mention_files, &project_path);
+        if !matches!(query, Query::Ready(_))
+            && self.mention_file_index_path.as_ref() != Some(&project_path)
         {
+            self.clear_mention_file_index();
+        }
+        match query {
             Query::Ready(files) => {
                 if !Arc::ptr_eq(&self.mention_file_index, &files) {
                     self.mention_file_index = Arc::clone(&files);
@@ -534,21 +542,9 @@ impl Launcher {
             }
             Query::Pending => {
                 self.mention_file_index_loading = true;
-                if self.mention_file_index_path.as_ref() != Some(&project_path) {
-                    self.mention_file_index = Arc::new(Vec::new());
-                    self.mention_file_index_generation =
-                        self.mention_file_index_generation.wrapping_add(1);
-                    self.mention_file_index_path = None;
-                }
             }
             Query::Missing(token) => {
                 self.mention_file_index_loading = true;
-                if self.mention_file_index_path.as_ref() != Some(&project_path) {
-                    self.mention_file_index = Arc::new(Vec::new());
-                    self.mention_file_index_generation =
-                        self.mention_file_index_generation.wrapping_add(1);
-                    self.mention_file_index_path = None;
-                }
                 let path = project_path.clone();
                 let origin = self.server.applied_connection();
                 cx.spawn(async move |launcher, cx| {
@@ -564,7 +560,7 @@ impl Launcher {
                                 },
                             ) {
                                 Ok(launcher_client::WorkspaceResult::ProjectFiles { entries }) => {
-                                    Ok(entries)
+                                    Ok(prompt_tags::MentionFiles::new(entries))
                                 }
                                 Ok(_) => {
                                     Err("unexpected daemon response for project files".to_owned())
@@ -602,12 +598,14 @@ impl Launcher {
                                     // A later @ must request a fresh index.
                                     launcher.clear_mention_file_index();
                                 }
+                                launcher.sync_composer_semantic_tags(cx);
                                 cx.notify();
                             } else if launcher.selected_workspace_path()
                                 == Some(project_path.as_path())
                             {
                                 if accepted {
                                     launcher.refresh_mention_files(project_path, cx);
+                                    launcher.sync_composer_semantic_tags(cx);
                                 } else {
                                     launcher.mention_file_index_loading = false;
                                 }
@@ -756,7 +754,7 @@ impl Launcher {
                 }
                 _ => {
                     let mut rows = composer_complete::filter_files(
-                        &self.mention_file_index,
+                        &self.mention_file_index.entries,
                         &trigger.query,
                         &mut matcher,
                     )
@@ -988,7 +986,7 @@ impl Launcher {
         let at_limit = trigger.kind == TriggerKind::File
             && !loading
             && matches!(file_mode, Some(FileMentionMode::Relative))
-            && self.mention_file_index.len() >= FILE_INDEX_CAP;
+            && self.mention_file_index.entries.len() >= FILE_INDEX_CAP;
         if rows.is_empty() && !loading && !at_limit {
             return None;
         }

@@ -44,7 +44,7 @@ pub enum SemanticTagInfo {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HoveredTagPayload {
     Attachment(ComposerDraftAttachment),
     Command {
@@ -57,6 +57,25 @@ pub enum HoveredTagPayload {
         path: String,
         is_dir: bool,
     },
+}
+
+impl From<SemanticTagInfo> for HoveredTagPayload {
+    fn from(info: SemanticTagInfo) -> Self {
+        match info {
+            SemanticTagInfo::Command {
+                name,
+                scope,
+                argument_hint,
+                description,
+            } => Self::Command {
+                name,
+                scope,
+                argument_hint,
+                description,
+            },
+            SemanticTagInfo::Mention { path, is_dir } => Self::Mention { path, is_dir },
+        }
+    }
 }
 
 /// Hover target reported by [`TextInput`] / [`ComposerInput`] when the pointer
@@ -80,6 +99,7 @@ pub(super) enum InlineTagSource {
 
 #[derive(Clone, Debug)]
 pub(super) struct PathTagLayout {
+    pub display_range: Range<usize>,
     pub source: InlineTagSource,
     pub id: String,
     pub tone: TagTone,
@@ -101,6 +121,7 @@ impl PathTagLayout {
 
 #[derive(Clone, Copy)]
 struct DisplaySpan {
+    source: InlineTagSource,
     start: usize,
     end: usize,
     open_len: usize,
@@ -127,13 +148,14 @@ fn merged_display_spans(
     semantic_tags: &[SemanticTag],
 ) -> Vec<DisplaySpan> {
     let mut spans = Vec::with_capacity(path_spans.len() + semantic_tags.len());
-    for (range, _) in path_spans {
+    for (index, (range, _)) in path_spans.iter().enumerate() {
         if range.end <= content.len()
             && range.len() >= OPEN_DELIM_LEN + CLOSE_DELIM_LEN
             && content.is_char_boundary(range.start)
             && content.is_char_boundary(range.end)
         {
             spans.push(DisplaySpan {
+                source: InlineTagSource::Path(index),
                 start: range.start,
                 end: range.end,
                 open_len: OPEN_DELIM_LEN,
@@ -141,7 +163,7 @@ fn merged_display_spans(
             });
         }
     }
-    for tag in semantic_tags {
+    for (index, tag) in semantic_tags.iter().enumerate() {
         if tag.range.end <= content.len()
             && tag.range.len() > tag.sigil_len
             && content.is_char_boundary(tag.range.start)
@@ -149,6 +171,7 @@ fn merged_display_spans(
             && content.is_char_boundary(tag.range.end)
         {
             spans.push(DisplaySpan {
+                source: InlineTagSource::Semantic(index),
                 start: tag.range.start,
                 end: tag.range.end,
                 open_len: tag.sigil_len,
@@ -157,40 +180,23 @@ fn merged_display_spans(
         }
     }
     spans.sort_by_key(|span| (span.start, span.end));
-    let mut filtered = Vec::with_capacity(spans.len());
     let mut cursor = 0;
-    for span in spans {
-        if span.start >= cursor {
-            cursor = span.end;
-            filtered.push(span);
+    spans.retain(|span| {
+        if span.start < cursor {
+            return false;
         }
-    }
-    filtered
+        cursor = span.end;
+        true
+    });
+    spans
 }
 
-pub(crate) fn attachment_tone(item: &ComposerDraftAttachment) -> TagTone {
+fn attachment_style(item: &ComposerDraftAttachment) -> (TagTone, &'static str) {
     if is_pending(item) {
-        TagTone::Pending
-    } else if item.is_dir {
-        TagTone::Folder
-    } else if item.is_image {
-        TagTone::Image
+        (TagTone::Pending, "icons/cloud-upload.svg")
     } else {
-        TagTone::File
+        inline_tags::attachment_style(&item.name, item.is_dir, item.is_image)
     }
-}
-
-pub(crate) fn tag_icon(item: &ComposerDraftAttachment) -> &'static str {
-    if is_pending(item) {
-        return "icons/cloud-upload.svg";
-    }
-    if item.is_dir {
-        return "icons/folder.svg";
-    }
-    if item.is_image {
-        return "icons/file-types/image.svg";
-    }
-    crate::app::file_icon_for_name(&item.name)
 }
 
 pub(super) fn is_pending(item: &ComposerDraftAttachment) -> bool {
@@ -204,6 +210,58 @@ pub(super) fn display_text(
     path_spans: &[(Range<usize>, ComposerDraftAttachment)],
     semantic_tags: &[SemanticTag],
 ) -> SharedString {
+    project_display(content, path_spans, semantic_tags, |_, _| {})
+}
+
+/// The glyph run colors, pill geometry and hit testing use the exact same
+/// ranges. Record them as the pads are emitted instead of reconstructing
+/// and sorting all spans for each endpoint of every tag during paint.
+pub(super) fn display_for_layout(input: &TextInput) -> (SharedString, Vec<PathTagLayout>) {
+    if input.password || !input.has_inline_tags() {
+        return (input.display_text(), Vec::new());
+    }
+    let mut tags = Vec::with_capacity(input.path_spans.len() + input.semantic_tags.len());
+    let text = project_display(
+        &input.content,
+        &input.path_spans,
+        &input.semantic_tags,
+        |source, display_range| {
+            let (id, tone, icon) = match source {
+                InlineTagSource::Path(index) => {
+                    let (range, item) = &input.path_spans[index];
+                    let (tone, icon) = attachment_style(item);
+                    let id = item
+                        .tag
+                        .as_ref()
+                        .map(|tag| tag.id.clone())
+                        .unwrap_or_else(|| format!("path-{index}-{}", range.start));
+                    (id, tone, icon)
+                }
+                InlineTagSource::Semantic(index) => {
+                    let tag = &input.semantic_tags[index];
+                    (tag.id.clone(), tag.tone, tag.icon)
+                }
+            };
+            tags.push(PathTagLayout {
+                display_range,
+                source,
+                id,
+                tone,
+                icon,
+                rects: Vec::new(),
+                close_bounds: Bounds::default(),
+            });
+        },
+    );
+    (text, tags)
+}
+
+fn project_display(
+    content: &str,
+    path_spans: &[(Range<usize>, ComposerDraftAttachment)],
+    semantic_tags: &[SemanticTag],
+    mut record: impl FnMut(InlineTagSource, Range<usize>),
+) -> SharedString {
     if path_spans.is_empty() && semantic_tags.is_empty() {
         return SharedString::new(content);
     }
@@ -213,9 +271,11 @@ pub(super) fn display_text(
     let mut cursor = 0;
     for span in spans {
         out.push_str(&content[cursor..span.start]);
+        let start = out.len();
         out.push_str(OPEN_PAD);
         out.push_str(&content[span.start + span.open_len..span.end - span.close_len]);
         out.push_str(CLOSE_PAD);
+        record(span.source, start..out.len());
         cursor = span.end;
     }
     out.push_str(&content[cursor..]);
@@ -342,21 +402,18 @@ pub(super) fn removal_range(content: &str, range: &Range<usize>) -> Range<usize>
     start..end
 }
 
-/// Compute window-space pill rectangles for a display byte range inside a
-/// shaped [`TextLayout`], honoring soft wraps cleanly.
-pub(super) fn pill_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
-    if range.is_empty() {
-        return Vec::new();
+/// Walk all ordered tag ranges and soft wraps together. GPUI clones every
+/// line handle for line_layouts() and scans from the first glyph for each
+/// x_for_index(), so doing either per tag makes long prompts quadratic.
+pub(super) fn layout_pills(layout: &TextLayout, tags: &mut Vec<PathTagLayout>) {
+    if tags.is_empty() {
+        return;
     }
     let bounds = layout.bounds();
     let line_height = layout.line_height();
-    let inset_y = px(1.25);
-    let pill_height = (line_height - inset_y * 2.0).max(px(14.0));
-    let outer_margin_x = px(2.0);
-    let mut rects = Vec::new();
     let mut row_top = bounds.top();
     let mut line_start = 0;
-
+    let mut index = 0;
     for line in layout.line_layouts() {
         let line_end = line_start + line.len();
         let unwrapped = &line.unwrapped_layout;
@@ -370,45 +427,61 @@ pub(super) fn pill_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds
             .chain([(line_end, unwrapped.width)]);
         let mut row_start = line_start;
         let mut row_start_x = Pixels::ZERO;
+        let mut glyphs = unwrapped
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .peekable();
+        let mut x_for = |byte: usize| {
+            while glyphs
+                .next_if(|glyph| glyph.index < byte - line_start)
+                .is_some()
+            {}
+            glyphs
+                .peek()
+                .map_or(unwrapped.width, |glyph| glyph.position.x)
+        };
 
         for (row_end, row_end_x) in row_ends {
-            let seg_start = range.start.max(row_start);
-            let seg_end = range.end.min(row_end);
-            if seg_start < seg_end {
-                let x_for =
-                    |index| bounds.left() + unwrapped.x_for_index(index - line_start) - row_start_x;
-                let left = x_for(seg_start);
-                let right = x_for(seg_end);
-                if right > left {
-                    rects.push(Bounds::new(
-                        point(left, row_top + inset_y),
-                        size(right - left, pill_height),
-                    ));
+            while let Some(tag) = tags.get_mut(index) {
+                let range = &tag.display_range;
+                if range.start >= row_end {
+                    break;
                 }
+                let start = range.start.max(row_start);
+                let end = range.end.min(row_end);
+                if start < end {
+                    let left = bounds.left() + x_for(start) - row_start_x;
+                    let right = bounds.left() + x_for(end) - row_start_x;
+                    if right > left {
+                        tag.rects.push(inline_tags::pill_bounds(
+                            Bounds::new(point(left, row_top), size(right - left, line_height)),
+                            tag.rects.is_empty(),
+                            end == range.end,
+                        ));
+                    }
+                }
+                if range.end > row_end {
+                    break;
+                }
+                index += 1;
             }
             row_start = row_end;
             row_start_x = row_end_x;
             row_top += line_height;
         }
-
-        line_start = line_end + 1;
-        if line_start > range.end {
+        if index == tags.len() {
             break;
         }
+        line_start = line_end + 1;
     }
-
-    if let Some(first) = rects.first_mut()
-        && first.size.width > outer_margin_x * 2.0
-    {
-        first.origin.x += outer_margin_x;
-        first.size.width -= outer_margin_x;
-    }
-    if let Some(last) = rects.last_mut()
-        && last.size.width > outer_margin_x * 2.0
-    {
-        last.size.width -= outer_margin_x;
-    }
-    rects
+    tags.retain_mut(|tag| {
+        let Some(last) = tag.rects.last() else {
+            return false;
+        };
+        tag.close_bounds = close_button_bounds(*last);
+        true
+    });
 }
 
 pub(super) fn close_button_bounds(rect: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -423,11 +496,47 @@ fn label(name: &str) -> String {
     format!("⟦{}⟧", if name.is_empty() { "…" } else { name })
 }
 
+/// Resolve ordered UTF-16 path spans in one pass over the UTF-8 source.
+/// Only the verified occurrence is an attachment, not other identical text.
+#[derive(Default)]
+pub(crate) struct PathCursor {
+    units: usize,
+    byte: usize,
+}
+
+impl PathCursor {
+    pub(crate) fn resolve(
+        &mut self,
+        text: &str,
+        tag: &PathTag,
+        literal: &str,
+    ) -> Option<Range<usize>> {
+        if literal.is_empty()
+            || tag.start < self.units
+            || tag.end.checked_sub(tag.start) != Some(literal.encode_utf16().count())
+        {
+            return None;
+        }
+        while self.units < tag.start {
+            let ch = text[self.byte..].chars().next()?;
+            self.byte += ch.len_utf8();
+            self.units += ch.len_utf16();
+        }
+        if self.units != tag.start || !text[self.byte..].starts_with(literal) {
+            return None;
+        }
+        let start = self.byte;
+        self.byte += literal.len();
+        self.units = tag.end;
+        Some(start..self.byte)
+    }
+}
+
 pub(super) fn project(draft: ComposerDraft) -> (String, Spans) {
     let mut text = String::new();
     let mut paths = Vec::new();
-    let mut remaining = draft.text.as_str();
-    let mut offset = 0;
+    let mut cursor = PathCursor::default();
+    let mut copied = 0;
     let mut legacy = Vec::new();
     for mut item in draft.attachments {
         let Some(tag) = &item.tag else {
@@ -444,31 +553,21 @@ pub(super) fn project(draft: ComposerDraft) -> (String, Spans) {
             legacy.push(item);
             continue;
         };
-        while offset < tag.start && !remaining.is_empty() {
-            let c = remaining.chars().next().unwrap();
-            text.push(c);
-            remaining = &remaining[c.len_utf8()..];
-            offset += c.len_utf16();
-        }
         let literal = if tag.source == PathSource::Pending {
             "\u{fffc}"
         } else {
             item.path.to_str().unwrap_or_default()
         };
-        if literal.is_empty()
-            || offset != tag.start
-            || offset + literal.encode_utf16().count() != tag.end
-            || !remaining.starts_with(literal)
-        {
+        let Some(range) = cursor.resolve(&draft.text, tag, literal) else {
             continue;
-        }
-        offset = tag.end;
-        remaining = &remaining[literal.len()..];
+        };
+        text.push_str(&draft.text[copied..range.start]);
+        copied = range.end;
         let start = text.len();
         text.push_str(&label(&item.name));
         paths.push((start..text.len(), item));
     }
-    text.push_str(remaining);
+    text.push_str(&draft.text[copied..]);
     for item in legacy {
         if !text.is_empty() {
             text.push(' ');
@@ -762,8 +861,7 @@ impl ComposerInput {
                 if let Some(hovered) = input.hovered_path_tag.as_mut()
                     && hovered.id == id
                 {
-                    hovered.tone = attachment_tone(&resolved);
-                    hovered.icon = tag_icon(&resolved);
+                    (hovered.tone, hovered.icon) = attachment_style(&resolved);
                     hovered.payload = HoveredTagPayload::Attachment(resolved);
                     let next = Some(hovered.clone());
                     cx.emit(PathTagHoverEvent(next));
@@ -930,5 +1028,28 @@ mod tests {
         }
         assert_eq!(removal_range(sem_text, &(0..12)), 0..13);
         assert_eq!(removal_range(sem_text, &(19..32)), 19..33);
+
+        // The paint snapshot must preserve source indices when the two input
+        // lists interleave and UTF-8 byte lengths change during projection.
+        let mixed = format!("/find-skills\n{a} @src/input.rs ");
+        let path_start = mixed.find('⟦').unwrap();
+        let mixed_paths = vec![(path_start..path_start + a.len(), make_item("a", "图.png"))];
+        let mut mixed_tags = sem;
+        let mention_start = mixed.find('@').unwrap();
+        mixed_tags[1].range = mention_start..mixed.len() - 1;
+        let mut snapshot = Vec::new();
+        let shown = project_display(&mixed, &mixed_paths, &mixed_tags, |source, range| {
+            snapshot.push((source, range));
+        });
+        let expected = [
+            (InlineTagSource::Semantic(0), "find-skills"),
+            (InlineTagSource::Path(0), "图.png"),
+            (InlineTagSource::Semantic(1), "src/input.rs"),
+        ];
+        assert_eq!(snapshot.len(), expected.len());
+        for ((source, range), (expected_source, name)) in snapshot.into_iter().zip(expected) {
+            assert_eq!(source, expected_source);
+            assert_eq!(&shown[range], format!("{OPEN_PAD}{name}{CLOSE_PAD}"));
+        }
     }
 }
