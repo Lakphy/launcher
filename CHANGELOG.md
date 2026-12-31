@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.8]
+
+- Keep inline tags for attachments, `@` file mentions, skills, and slash commands visible after sending a message and when reopening a conversation.
+- Preview tags and open files from sent messages with the mouse or keyboard. Search and copy still use the original text, including full file paths.
+
 ## [0.7.7]
 
 - Fix double-click and triple-click word/paragraph selection across the composer and chat transcript with native macOS CJK word segmentation and unit-granularity drag extension.
